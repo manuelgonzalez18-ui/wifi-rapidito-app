@@ -37,14 +37,12 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - uses: actions/checkout@v4
-        with:
-          ref: 548c50bbb797511b5332f8c778c757ddebdea537
-          sparse-checkout: |
-            public
-            vps
-            tests
-          persist-credentials: false
+      - name: Extract only the reviewed files from pinned revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/tarball/548c50bbb797511b5332f8c778c757ddebdea537" | tar -xz --strip-components=1 --wildcards '*/tests/wa.php' '*/public/rapidito_service.php' '*/public/rapidito_whatsapp.php' '*/public/crm_payment_lib.php' '*/public/banesco_api.php' '*/vps/rapidito_reply.py' '*/vps/rapidito_cobros.py'
       - name: Check isolated payment tests
         run: |
           set -euo pipefail
