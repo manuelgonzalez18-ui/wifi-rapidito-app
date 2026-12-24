@@ -29,3 +29,10 @@ foreach(['ok','zero','wrong','changed','duplicate','partial','mismatch','short',
     if($post!==(int)($case==='ok')||$result!==($case==='ok'?'registered':'review'))throw new Exception($case);
 }
 echo "CHECK 13 cases passed\n";
+$credit=['trnType'=>'CR','amount'=>2500,'referenceNumber'=>'000123456','trnDate'=>$day];
+if(waCredit(['success'=>true,'data'=>['transactionDetail'=>$credit]])['confirmedReference']!=='000123456')throw new Exception('bank reference');
+foreach([[],[$credit,$credit],[['trnType'=>'DR']]] as $bad){
+    try{waCredit(['success'=>true,'data'=>['transactionDetail'=>$bad]]);throw new Exception('expected rejection');}
+    catch(DomainException $e){}
+}
+echo "CHECK credit guards passed\n";
