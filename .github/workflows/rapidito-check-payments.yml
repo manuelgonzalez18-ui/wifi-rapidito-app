@@ -37,32 +37,67 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Check billing channel and activity flags only
+      - name: Install billing feedback and verify channel
         run: |
           set -euo pipefail
           remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
           target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          "${remote[@]}" "docker logs --since 2026-12-24T04:00:00Z $target 2>&1 | awk '/COBROS request accepted/{r=1} /COBROS notice accepted/{n=1} /COBROS manual review/{e=1} /COBROS validation/{v=1} /POST \\/webhook/{h=1} END{print \"CHECK webhook receipt notice error validation\",h+0,r+0,n+0,e+0,v+0}'"
-          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
-          import os,httpx,hmac,pathlib,sqlite3,hashlib,datetime
-          print('CHECK UTC',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          curl -fsSL "https://raw.githubusercontent.com/manuelgonzalez18-ui/wifi-rapidito-app/371484e84778b875e5082e2df0eea3fb8a614963/vps/rapidito_reply.py" -o reply.py
+          echo '90dbf0c0988bc25889cd2fa69e93e0e0ac2666aacf75a35e8dbef6f1024561f0  reply.py' | sha256sum -c -
+          "${remote[@]}" "docker exec -i $target sh -c 'cat > /app/rapidito_reply.stage'" < reply.py
+          curl -fsSL "https://raw.githubusercontent.com/manuelgonzalez18-ui/wifi-rapidito-app/371484e84778b875e5082e2df0eea3fb8a614963/vps/rapidito_cobros.py" -o intake.py
+          echo 'b014ded8880146d0c90d3d818c2b7b597742226445ea1578696dda43a9f39e3f  intake.py' | sha256sum -c -
+          "${remote[@]}" "docker exec -i $target sh -c 'cat > /app/rapidito_cobros.stage'" < intake.py
+          "${remote[@]}" "bash -se -- $target" <<'REMOTE'
+          target="$1"
+          set -eo pipefail
+          docker exec -i "$target" python -B - <<'PY'
+          import hashlib,pathlib,datetime,shutil,os
           p=pathlib.Path('/app/rapidito_reply.py')
-          print('CHECK release',p.exists() and hashlib.sha256(p.read_bytes()).hexdigest()=='67590d552a8d1a94b161181e04c4a4e8de1f24cd3bd1bb16008a240068deafa9')
-          d=pathlib.Path('/var/lib/rapidito-cobros')
-          data=b'{"object":"whatsapp_business_account","entry":[]}'
-          sig='sha256='+hmac.digest((d/'app-secret').read_bytes().strip(),data,'sha256').hex()
-          r=httpx.post('https://webhook.wifirapidito.com/webhook',content=data,headers={'Content-Type':'application/json','X-Hub-Signature-256':sig},timeout=10)
-          print('CHECK endpoint',r.status_code,r.headers.get('x-rapidito-routing')=='billing-v1')
-          import rapidito_cobros as b
-          for path in [b.PHONE,b.WABA+'/subscribed_apps']:
-              r=httpx.get('https://graph.facebook.com/'+os.getenv('META_GRAPH_VERSION','v23.0')+'/'+path,headers={'Authorization':'Bearer '+os.environ['META_ACCESS_TOKEN']})
-              print('CHECK meta',r.status_code,bool(r.json().get('data') or r.json().get('id')))
-          c=sqlite3.connect('file:'+str(d/'claims.db')+'?mode=ro',uri=True)
-          print('CHECK crm_connection_configured',any(k.startswith(('CRMINBOX_','CRM_INBOX_')) for k in os.environ))
-          start=int(datetime.datetime(2026,12,24,4,tzinfo=datetime.timezone.utc).timestamp())
-          print('CHECK receipt_events',c.execute("select count(*) from claims where id like 'msg:%' and ts>=?",(start,)).fetchone()[0])
-          for status in ['partial','checking','review','submitted','reserved','registered']:
-              print('CHECK',status,c.execute("select count(*) from replies where state=? and started>=?",(status,start)).fetchone()[0])
-          print('CHECK intake_release',hashlib.sha256(pathlib.Path('/app/rapidito_cobros.py').read_bytes()).hexdigest())
+          q=p.with_suffix('.stage')
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='67590d552a8d1a94b161181e04c4a4e8de1f24cd3bd1bb16008a240068deafa9'
+          assert hashlib.sha256(q.read_bytes()).hexdigest()=='90dbf0c0988bc25889cd2fa69e93e0e0ac2666aacf75a35e8dbef6f1024561f0'
+          mod={}
+          exec(compile(q.read_bytes(),str(q),'exec'),mod)
+          assert mod['parse']('Cliente Prueba\n24 de diciembre\nBanco Venezuela\n04120000000\n1234.50\nReferencia\n7000123',datetime.date(2026,12,24))['reference']=='000123'
+          assert mod['needs_support']('quiero cambiar la clave') and mod['needs_support']('no tengo internet') and not mod['needs_support']('falla el pago')
+          assert 'https://wa.me/584242268245' in mod['SUPPORT']
+          assert mod['wants_validation']('quiero validar un pago') and 'comprobante' in mod['PAYMENT_GUIDE']
+          assert mod['wants_promise']('Quiero una promesa de pago')
+          assert mod['promise_limit'](datetime.date(2026,12,31))==datetime.date(2027,1,5)
+          assert os.getenv('WISPHUB_API_KEY')
+          assert mod['httpx'].get(mod['PROMISE_URL']+'?health=1',timeout=10).json()['status']=='ready'
+          assert callable(mod['activation_note'])
+          print('CHECK promise_activation_ready')
+          a=pathlib.Path('/app/rapidito_cobros.py')
+          t=a.with_suffix('.stage')
+          assert hashlib.sha256(a.read_bytes()).hexdigest()=='5aae7b8cb055818cc8826b1318e0c6c367b8cd70904fe348a419799982ed2e41'
+          assert hashlib.sha256(t.read_bytes()).hexdigest()=='b014ded8880146d0c90d3d818c2b7b597742226445ea1578696dda43a9f39e3f'
+          compile(t.read_bytes(),str(t),'exec')
+          assert callable(mod['follow_up'])
+          shutil.copy2(a,a.with_suffix('.before-notice'))
+          shutil.copy2(p,p.with_suffix('.before-notice'))
+          os.replace(q,p)
+          os.replace(t,a)
+          print('CHECK parser_installed')
           PY
+          docker restart "$target" >/dev/null
+          for i in {1..15}; do
+           if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
+          import rapidito_reply,httpx,hmac,pathlib,rapidito_cobros
+          assert hasattr(rapidito_cobros.Billing,'image_help') and hasattr(rapidito_reply,'follow_up')
+          data=b'{"object":"whatsapp_business_account","entry":[]}'
+          sig='sha256='+hmac.digest(pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes().strip(),data,'sha256').hex()
+          r=httpx.post('https://webhook.wifirapidito.com/webhook',content=data,headers={'Content-Type':'application/json','X-Hub-Signature-256':sig},timeout=6)
+          assert r.status_code==200 and r.headers.get('x-rapidito-routing')=='billing-v1'
+          print("CHECK healthy")
+          PY
+           then exit 0; fi
+           sleep 3
+          done
+          docker exec "$target" mv /app/rapidito_cobros.before-notice /app/rapidito_cobros.py
+          docker exec "$target" mv /app/rapidito_reply.before-notice /app/rapidito_reply.py
+          docker restart "$target" >/dev/null
+          exit 1
+          REMOTE
