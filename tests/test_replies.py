@@ -96,7 +96,7 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             get=AsyncMock(side_effect=[dict(count=len(rows),results=rows),dict(facturas=bills),f])
             return (await promise_invoice(get,'Ana Perez','584140000000'))[0]
         bill=dict(id=99)
-        self.assertEqual(await check([bill]),'99')
+        self.assertEqual(await check([bill]),('99','13'))
         self.assertIsNone(await check([]))
         self.assertIsNone(await check([bill,bill]))
         self.assertIsNone(await check([bill],[dict(c,telefono='04120000000')]))
@@ -122,21 +122,45 @@ class Replies(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
         today=datetime(2026,12,31,tzinfo=CARACAS)
         due=promise_limit(today.date())
-        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.datetime') as clock, patch('vps.rapidito_reply.promise_invoice',new_callable=AsyncMock) as find, patch('httpx.AsyncClient.post',new_callable=AsyncMock) as post:
+        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.datetime') as clock, patch('vps.rapidito_reply.promise_invoice',new_callable=AsyncMock) as find, patch('vps.rapidito_reply.service_state',new_callable=AsyncMock,return_value='activo') as state, patch('httpx.AsyncClient.post',new_callable=AsyncMock) as post:
             clock.now.return_value=today
             b=Billing(b'key','fake','v23.0',d+'/db')
             async def submit():
                 return await register_promise(b,'584140000000','Ana Perez',due,today.date())
-            find.return_value=('99',None)
+            find.return_value=(('99','13'),None)
             post.return_value=httpx.Response(201,json={'id_factura':99,'fecha_limite':'2027-01-05'})
             self.assertIn('05/01/2027',await submit())
             self.assertIn('Ya recibimos',await submit())
             post.assert_awaited_once()
             self.assertEqual(post.await_args.kwargs['json']['fecha_limite'],'2027-01-05')
             self.assertEqual(post.await_args.kwargs['json']['accion'],0)
-            find.return_value=('100',None)
+            find.return_value=(('100','13'),None)
             post.return_value=httpx.Response(423)
             self.assertIn('restricción',await submit())
-            find.return_value=('101',None)
+            find.return_value=(('101','13'),None)
             post.return_value=httpx.Response(200,json={'error':'invalid'})
             self.assertEqual(await submit(),REVIEW)
+            find.return_value=(('102','13'),None)
+            post.return_value=httpx.Response(201,json={'id_factura':102})
+            state.side_effect=['suspendido','activo']
+            self.assertIn('servicio está activo',await submit())
+            self.assertEqual(post.await_args.kwargs['json']['accion'],1)
+            self.assertEqual(post.await_args.kwargs['json']['id_factura'],102)
+            find.return_value=(('103','13'),None)
+            state.side_effect=['suspendido']
+            post.return_value=httpx.Response(423)
+            self.assertIn('restricción',await submit())
+            state.side_effect=['cancelado']
+            before=post.await_count
+            self.assertEqual(await submit(),REVIEW)
+            self.assertEqual(post.await_count,before)
+
+    async def test_activation_verification(self):
+        with patch('asyncio.sleep',new_callable=AsyncMock):
+            suspended=dict(id_servicio=13,estado='Suspendido')
+            active=dict(id_servicio=13,estado='Activo')
+            get=AsyncMock(side_effect=[suspended,active])
+            self.assertIn('está activo',await activation_note(get,'13'))
+            get.assert_awaited_with('clientes/13/')
+            for replies in [[suspended]*3,[dict(id_servicio=14,estado='Activo')],[httpx.ReadTimeout('timeout')]*3]:
+                self.assertIn('Solicitamos',await activation_note(AsyncMock(side_effect=replies),'13'))
