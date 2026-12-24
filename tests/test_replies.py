@@ -26,3 +26,12 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             fake.assert_not_awaited()
             await asyncio.gather(*(b.process(msg,None) for i in range(3)))
             fake.assert_awaited_once()
+
+    def test_natural(self):
+        today=datetime(2026,12,24).date()
+        msg='María Pérez\n24 de diciembre\nBanco Venezuela\n04120000000\n1234.50\nReferencia\n7000123'
+        expected=dict(holder='María Pérez',date='2026-12-24',bank='0102',phone='584120000000',amount='1234.50',reference='000123')
+        for body in [msg,msg.replace('Referencia\n','Ref. '),msg.replace('\n',', '), msg.replace('24 de diciembre','24 diciembre del 2026'),msg.replace('Referencia','Referencia:')]:
+            self.assertEqual(parse(body,today),expected)
+        for bad in [msg.replace('24 de','23 de'),msg.replace('24 de','32 de'),msg+'\nReferencia: 100000',msg.replace('1234.50','1234,50'),msg.replace('7000123',''),msg.replace('Banco Venezuela','Banco desconocido')]:
+            self.assertFalse(parse(bad,today))
