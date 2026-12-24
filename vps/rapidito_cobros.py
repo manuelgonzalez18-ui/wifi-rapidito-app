@@ -38,7 +38,7 @@ def receipt(text):
     if re.search(r"rechazad|pendiente|fallid|reversad|anulad|cancelad|procesando|no (se )?(realiz|aprob|complet|proces)|insuficiente|error", s):
         return False
     return all(re.search(pattern, s) for pattern in (
-        r"pago movil|transferencia|pago realizado|operacion exitosa|comprobante de pago",
+        r"\bpago\s*movil(?:\s*bdv)?\b|transferencia|pago realizado|operacion exitosa|comprobante de pago",
         r"(?:ref(?:erencia)?\b|operacion\b|transaccion\b)[^0-9]{0,24}\d{6,20}\b",
         r"(?:\bbs\b|\bves\b|monto|importe)[^0-9]{0,15}\d|\d[.,]\d\d\s*(?:bs|ves)\b",
     ))
