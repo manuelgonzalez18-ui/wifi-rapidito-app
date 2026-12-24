@@ -74,6 +74,28 @@ def split_fields(body):
                 result.append((None,line))
     return [] if pending else result
 
+PROMO_NOTE = 'Si pagaste en la promoción de pronto pago, agrega una línea que diga «Pagué en promoción».'
+
+def promotion_lines(body):
+    """Only an explicit statement from the sender, never OCR or an inferred price."""
+    if not isinstance(body,str) or len(body)>1500:
+        return body, None
+    rest=[]
+    claim=None
+    for line in body.splitlines():
+        clean=' '.join(fold(line).strip(' .!,¡*').split())
+        clean=re.sub(r'^(?:hola|buenos dias|buenas tardes|buenas noches)[, ]+', '', clean)
+        if re.fullmatch(r'(?:no (?:pague|pago|participe) (?:en |con |por )?(?:la )?(?:promo(?:cion)?|pronto pago)|sin promocion|pago regular)',clean):
+            claim=False
+        elif claim is not False and re.fullmatch(
+            r'(?:(?:yo )?(?:ya )?(?:pague|pago|pago realizado|realice (?:el |mi )?pago|hice (?:el |mi )?pago|mi pago (?:fue|es)|aproveche|me acogi)(?: (?:en|con|por|de|a|del))? )?'
+            r'(?:(?:la|el) )?(?:promo(?:cion)?(?: de inicio)?(?: (?:por |de )?pronto pagos?)?|pronto pagos?)'
+            r'(?: (?:de |por )?\$?19(?:[.,]00)? *(?:\$|usd|dolares)?)?',clean):
+            claim=True
+        else:
+            rest.append(line)
+    return '\n'.join(rest),claim
+
 def parse(body,today=None):
     if not isinstance(body,str) or len(body)>1500:
         return {}
@@ -122,10 +144,11 @@ def collect(db,key,fields,now,stamp):
         if saved and saved[1]!='partial': return
         data=json.loads(saved[0]) if saved else {}
         if any(k in data and data[k]!=v for k,v in fields.items()):
-            if len(fields)!=6: return
-            data={}
+            if not set(FIELDS).issubset(fields) and any(
+                    k!='early_payment' and k in data and data[k]!=v for k,v in fields.items()): return
+            if set(FIELDS).issubset(fields): data={}
         data.update(fields)
-        ready=set(data)==set(FIELDS)
+        ready=set(FIELDS).issubset(data)
         c.execute("INSERT OR REPLACE INTO replies VALUES(?,?,?,?)",(key,row[0],'' if ready else json.dumps(data),'checking' if ready else 'partial'))
         if ready: return data
 
@@ -150,7 +173,7 @@ Cuando te confirmemos que lo recibimos, envía estos datos en *un solo mensaje*,
 5. Monto exacto en Bs, con punto y dos decimales (ejemplo 23724.16)
 6. Últimos 6 dígitos de la referencia
 
-Escribe solo los datos, sin numerarlos. ¡Gracias! ⚡"""
+Escribe solo los datos, sin numerarlos. ¡Gracias! ⚡""" + "\n" + PROMO_NOTE
 
 def wants_validation(body):
     if not isinstance(body,str) or len(body)>240:
@@ -395,7 +418,7 @@ MENU = ('¡Hola! 👋 Soy Rapidito, el asistente de *Wifi Rapidito*. ¿En qué p
         'Escribe *validar pago*, *promesa de pago* o *soporte técnico*. Si ya pagaste, puedes enviar una foto legible del comprobante.')
 READY = ('Recibimos tu comprobante. Para continuar, envía en un solo mensaje estos datos, uno por línea y en este orden.\n\n'
          'Nombre completo del titular\nFecha del pago (DD/MM/AAAA)\nCódigo del banco de origen (4 dígitos)\n'
-         'Teléfono del Pago Móvil\nMonto en Bs con dos decimales (ejemplo 23724.16)\nÚltimos 6 dígitos de la referencia')
+         'Teléfono del Pago Móvil\nMonto en Bs con dos decimales (ejemplo 23724.16)\nÚltimos 6 dígitos de la referencia') + '\n' + PROMO_NOTE
 RESULTS = {
     'registered':'✅ Tu pago quedó registrado y WispHub confirmó que el servicio está activo. ¡Gracias por tu pago!',
     'submitted':'El banco confirmó el pago. Aún falta confirmar el registro y la activación en WispHub. No repitas el pago.',
@@ -468,12 +491,15 @@ async def handle(b,msg):
     stamp=int(msg.get('timestamp',0))
     if not re.fullmatch(r'58[4]\d{9}',sender) or not -60<=now-stamp<3600: return
     body=msg.get('text',{}).get('body','')
+    body,claim=promotion_lines(body)
     fields=parse(body,datetime.fromtimestamp(stamp,timezone(timedelta(hours=-4))).date())
     key=hmac.digest(b.secret,sender.encode(),'sha256').hex()
     if not fields and isinstance(body,str) and not needs_support(body) and not wants_promise(body):
         receipt=await asyncio.to_thread(current_receipt,b.db,key,now)
         if receipt and receipt[1]=='partial' and not await asyncio.to_thread(promise_store,b.db,key,'read',now):
             fields=receipt_parts(body,datetime.fromtimestamp(stamp,CARACAS).date())
+    if claim is not None and (fields or not body.strip()):
+        fields['early_payment']=claim
     if not fields or (set(fields)=={'holder','date'} and await asyncio.to_thread(promise_store,b.db,key,'read',now)):
         if wants_validation(body):
             mid=msg.get('id') or str(stamp)

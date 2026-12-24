@@ -112,3 +112,35 @@ foreach(['valid','different','before_invoice','already_paid','wrong_usd'] as $sc
     if($state!==$want || $post!==(int)($want!=='review') || ($post && $record['banesco_amount']!=='2475.00'))throw new Exception($scenario);
 }
 echo "CHECK historical rates, tolerance, currency and exact bank reconciliation passed\n";
+
+foreach(['floor','above','short','normal','wrong_bank_amount','duplicate','bad_flag','paid','future','zero_invoice','standard_invoice'] as $mode) {
+    $post=0;$lock=false;$record=null;
+    $input=$fields;
+    $input['early_payment']=match($mode){'normal'=>false,'bad_flag'=>'yes',default=>true};
+    $input['date']=$mode==='future'?'2099-12-31':'2024-01-07';
+    $input['amount']=match($mode){'short'=>'16999.99','above'=>'18100.99',default=>'17000.00'};
+    $read=function($path)use($crmFetch,$rates,$mode,&$post){
+        if(str_starts_with($path,'https:'))return $rates;
+        $res=$crmFetch($path);
+        $total=match($mode){'zero_invoice'=>0,'standard_invoice'=>25,default=>19};
+        if(str_ends_with($path,'saldo/'))$res['facturas'][0]['total']=$total;
+        if($path==='facturas/7/'){
+            $res['fecha_emision']='2024-01-01';
+            $res['total']=$total;
+            $res['total_cobrado']=$post?19:0;
+            if($mode==='paid')$res['estado']='Pagada';
+        }
+        return $res;
+    };
+    $verify=fn($f)=>['success'=>true,'confirmedReference'=>'123001234','date'=>$f['date'],'amount'=>$mode==='wrong_bank_amount'?'17000.01':$f['amount']];
+    $pay=function($id,$ref,$date,$method,$usd)use(&$post,&$lock){
+        if(!$lock||$usd!=='19.00'||$method!==16749)throw new Exception('promotion payload');
+        $post++;return ['success'=>true];
+    };
+    $reservePromo=function()use(&$lock,$mode){crmCheck($mode!=='duplicate','duplicate');$lock=true;};
+    try{$state=crmAutoRegister($input,$read,$verify,$reservePromo,$pay,function($r)use(&$record){$record=$r;return true;});}
+    catch(DomainException $e){$state='review';}
+    $ok=in_array($mode,['floor','above','zero_invoice','standard_invoice']);
+    if($post!==(int)$ok || $state!==($ok?'registered':'review') || ($ok && $record['banesco_amount']!==$input['amount']))throw new Exception('promotion '.$mode);
+}
+echo "CHECK promotion threshold, duplicate and bank controls passed\n";

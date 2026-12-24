@@ -29,7 +29,7 @@ Para poder validar tu transferencia y registrar tu mensualidad en *Wifi Rapidito
 - *Monto exacto* en bolívares con punto y dos decimales, sin separador de miles (ejemplo 12345.67):
 - *Referencia* (últimos 6 dígitos):
 
-Apenas nos confirmes estos datos, procedemos a validar y acreditar tu pago. ¡Gracias por tu preferencia! ⚡"""
+Si pagaste en la promoción de pronto pago, agrega una línea que diga «Pagué en promoción».\n\nApenas nos confirmes estos datos, procedemos a validar y acreditar tu pago. ¡Gracias por tu preferencia! ⚡"""
 
 
 def receipt(text):
@@ -143,11 +143,11 @@ class Billing:
         caption=item.get('caption','')
         if caption:
             if __package__:
-                from .rapidito_reply import parse,handle,receipt_parts,CARACAS,datetime
+                from .rapidito_reply import parse,handle,receipt_parts,CARACAS,datetime,promotion_lines
             else:
-                from rapidito_reply import parse,handle,receipt_parts,CARACAS,datetime
+                from rapidito_reply import parse,handle,receipt_parts,CARACAS,datetime,promotion_lines
             day=datetime.fromtimestamp(int(msg['timestamp']),CARACAS).date()
-            if parse(caption,day) or receipt_parts(caption,day):
+            if promotion_lines(caption)[1] is not None or parse(caption,day) or receipt_parts(caption,day):
                 return await handle(self,dict(msg,type='text',text={'body':caption}))
         result = await client.post(self.base+PHONE+"/messages",json={
             "messaging_product":"whatsapp","to":sender,"type":"text","text":{"body":REQUEST}})

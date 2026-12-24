@@ -84,9 +84,9 @@ function waCheckMonthly($day,$amount,$fetch) {
     crmCheck($cents>0 && $cents>=$min && $cents<=$max,'rate or amount');
 }
 
-function waDue($id,$holder,$fetch,$day) {
+function waDue($id,$holder,$fetch,$day,$promo) {
     $rows=$fetch("clientes/$id/saldo/")['facturas']??[];
-    crmCheck(count($rows)===1 && is_numeric($rows[0]['total']) && in_array((float)$rows[0]['total'],[0.0,25.0],true),'balance');
+    crmCheck(count($rows)===1 && is_numeric($rows[0]['total']) && in_array((float)$rows[0]['total'],$promo?[0.0,19.0,25.0]:[0.0,25.0],true),'balance');
     $invoice=(string)$rows[0]['id'];
     crmCheck(preg_match('/^[1-9][0-9]{0,14}$/D',$invoice),'invoice');
     $f=$fetch("facturas/$invoice/");
@@ -111,7 +111,7 @@ function waRegister(...$args) {
     } catch (Throwable $e) {
         $reason=$e->getMessage();
         waTrace(in_array($reason,['holder','directory','not_found','ambiguous','balance','invoice mismatch',
-            'rate or amount','changed','bank','bank details','ambiguous credit','audit'],true)
+            'rate or amount','promotion','changed','bank','bank details','ambiguous credit','audit'],true)
             ? $reason : 'review');
         throw $e;
     }
@@ -129,16 +129,25 @@ function waProcess($data,$fetch,$credit,$reserve,$register,$audit) {
     crmCheck(count($fields)===6 && preg_match('/^584[0-9]{9}$/D',$fields['phone'])
         && preg_match('/^0[0-9]{3}$/D',$fields['bank']) && strlen($fields['holder'])<=120
         && trim($fields['holder'])!=='','invalid');
-    waCheckMonthly($fields['date'],$fields['amount'],$fetch);
+    $promo=$data['early_payment']??false;
+    crmCheck(is_bool($promo),'promotion');
+    if ($promo) {
+        $tz=new DateTimeZone('America/Caracas');
+        crmCheck(waDay($fields['date'])<=new DateTimeImmutable('today',$tz)
+            && (int)str_replace('.','',$fields['amount'])>=1700000,'promotion');
+    } else {
+        waCheckMonthly($fields['date'],$fields['amount'],$fetch);
+    }
+    $usd=$promo?'19.00':'25.00';
     $sid=waFind($fields['holder'],$fetch);
-    $before=waDue($sid,$fields['holder'],$fetch,$fields['date']);
+    $before=waDue($sid,$fields['holder'],$fetch,$fields['date'],$promo);
     [$invoice,$user,$name]=$before;
     waTrace('invoice_ok');
     $ref=crmVerifyCredit($fields,$credit($fields));
     waTrace('bank_ok');
-    crmCheck(waDue($sid,$fields['holder'],$fetch,$fields['date'])===$before,'changed');
+    crmCheck(waDue($sid,$fields['holder'],$fetch,$fields['date'],$promo)===$before,'changed');
     $reserve($invoice,$ref,$fields['date'],'whatsapp_bot');
-    $result=$register($invoice,$fields['reference'],$fields['date'],16749,'25.00',$user);
+    $result=$register($invoice,$fields['reference'],$fields['date'],16749,$usd,$user);
     crmCheck(($result['success']??false)===true,'unconfirmed');
     $status='submitted';
     for($i=0;$i<3;$i++) {
@@ -147,7 +156,7 @@ function waProcess($data,$fetch,$credit,$reserve,$register,$audit) {
             $service=$fetch("clientes/$sid/");
             if(strtolower((string)$f['estado'])==='pagada' && strtolower((string)$service['estado'])==='activo'
                && (string)$service['id_servicio']===$sid && (string)$f['id_factura']===$invoice
-               && is_numeric($f['total_cobrado']??null) && (float)$f['total_cobrado']===25.0
+               && is_numeric($f['total_cobrado']??null) && (float)$f['total_cobrado']===(float)$usd
                && str_ends_with((string)$f['referencia'],$fields['reference'])) {
                 $status='registered';
                 break;
@@ -159,6 +168,7 @@ function waProcess($data,$fetch,$credit,$reserve,$register,$audit) {
         'client_name'=>$name,'username'=>$user,'amount'=>$fields['amount'],'currency'=>'VES',
         'bank_id'=>$fields['bank'],'payer_phone'=>$fields['phone'],'payment_date'=>$fields['date'],
         'reference'=>$fields['reference'],'banesco_reference'=>$ref,'banesco_status'=>'validated',
+        'payment_type_label'=>$promo?'Pronto pago USD 19':'Mensualidad USD 25',
         'banesco_amount'=>$fields['amount'],'banesco_date'=>$fields['date'],
         'method'=>'Transferencia Bancaria','wisphub_task_id'=>$result['task_id']??'',
         'wisphub_status'=>$status]),'audit');

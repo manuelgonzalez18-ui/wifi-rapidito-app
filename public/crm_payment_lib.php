@@ -39,6 +39,10 @@ function crmFields(array $input, $partial = false) {
         crmCheck((float)$out['amount'] > 0, 'El monto debe ser positivo.');
     }
     if (isset($out['phone'])) $out['phone'] = '58' . substr($out['phone'], -10);
+    if (array_key_exists('early_payment',$input)) {
+        crmCheck(is_bool($input['early_payment']),'Indicador de pronto pago inválido.');
+        $out['early_payment']=$input['early_payment'];
+    }
     return $out;
 }
 

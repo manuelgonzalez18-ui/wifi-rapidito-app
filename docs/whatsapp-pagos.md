@@ -23,3 +23,9 @@ Se aceptan montos entre 24,75 y 25,25 dólares multiplicados por la tasa, redond
 - Las etapas se anotan sin datos del cliente en wa-stages.log, en el directorio privado. La ruta pública rapidito_whatsapp.php usa los módulos del portal. Fuera de la raíz web, .wifi-rapidito-private contiene wa-service.php (rapidito_service.php) y wa-key. La clave correspondiente del contenedor está en /var/lib/rapidito-cobros/portal-key. No incluir secretos en Git.
 - Conservar ese directorio y claims.db al sustituir el contenedor. Verificar el montaje y empaquetar ambos módulos Python junto al adaptador ASGI antes de recrearlo. No reemplazar el bot activo por una versión incompatible.
 
+
+## Promoción de pronto pago
+
+El cliente indica «Pagué en promoción» en el pie de la foto o PDF, después del comprobante o como línea adicional en el mensaje de datos. La declaración corresponde al comprobante actual y debe llegar antes de cerrar la validación. El adaptador autenticado de CRM Inbox puede transmitir el booleano early_payment cuando exista esa declaración explícita. El importe o el texto extraído de la imagen por sí solos no indican una promoción.
+
+El mínimo inclusivo es Bs 17.000,00. Banesco debe confirmar el abono exacto. Se registran USD 19 por transferencia y se solicita activar el servicio en una única factura pendiente de 19, 25 o cero. WispHub puede ajustar el saldo del cliente por la diferencia. Los casos anteriores a la emisión, ambiguos, con pagos previos o fuera de estas condiciones pasan a revisión. No se aplica la tolerancia de la mensualidad ordinaria a esta promoción.
