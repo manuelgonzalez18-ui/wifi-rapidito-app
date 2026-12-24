@@ -4,6 +4,17 @@ from vps.rapidito_cobros import *
 
 sample="Pago Movil exitoso\nReferencia 12345678\nMonto Bs 1500,00"
 class Test(unittest.IsolatedAsyncioTestCase):
+    def test_bdv_ocr_damaged(self):
+        header = "Comprobante de operaci6n Pagom6vilBDV Comercios "
+        labels = "Fecha: Origen: Destino: Banco: Concepto:"
+        sample = header + "1.250,00 Bs " + labels
+        self.assertTrue(receipt(sample))
+        for status in ("pendiente", "fallida", "rechazado", "anulada", "reversado"):
+            self.assertFalse(receipt(sample + " " + status))
+        self.assertFalse(receipt(header + labels))
+        self.assertFalse(receipt(header + "1.250,00 Bs Fecha: Banco:"))
+        self.assertFalse(receipt("1.250,00 Bs " + labels))
+
     def test_bdv(self):
         lines = ["Comprobante de operación", "PagomóvilBDV Comercios",
                  "1.250,00 Bs", "Fecha:                 01/01/2026",
