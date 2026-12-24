@@ -1,0 +1,123 @@
+name: Rapidito read-only reconciliation
+
+on:
+  push:
+    branches: [diagnostico/rapidito-pagos-meta]
+    paths:
+      - '.github/workflows/rapidito-reconcile-once.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Configure Hostinger SSH
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test -n "$HOSTINGER_HOST"
+          test -n "$HOSTINGER_USER"
+          test -n "$HOSTINGER_SSH_KEY"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOSTINGER_SSH_KEY" | tr -d '\r' > ~/.ssh/hostinger_diag
+          chmod 600 ~/.ssh/hostinger_diag
+          ssh-keygen -y -f ~/.ssh/hostinger_diag >/dev/null
+          ssh-keyscan -T 10 -p 65002 -H "$HOSTINGER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Prepare single-use read-only lookup
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/hostinger_diag -p 65002 "$HOSTINGER_USER@$HOSTINGER_HOST" 'bash -s' <<'REMOTE'
+          set -eu
+          umask 077
+          cd "$HOME/domains/wifirapidito.com/public_html"
+          test -r banesco_api.php
+          grep -q 'function checkTransaction' banesco_api.php || exit 43
+          php -r 'exit(function_exists("openssl_verify")?0:44);'
+          test ! -e rapidito_revision_unica.php
+          tmp=$(mktemp ../.wifi-rapidito-private/consulta.XXXXXXXX)
+          trap 'rm -f "$tmp"' EXIT
+          cat > "$tmp" <<'CODE'
+          <?php
+          ini_set('display_errors','0');
+          header('Cache-Control: no-store, private');
+          header('Content-Type: application/json');
+          http_response_code(404);
+          if(empty($_SERVER['HTTPS']) || $_SERVER['HTTPS']==='off' || $_SERVER['REQUEST_METHOD']!=='POST' ||
+           time()>EXPIRY || time()>filemtime(__FILE__)+900 || (int)($_SERVER['CONTENT_LENGTH']??0)>4096) exit;
+          $raw=file_get_contents('php://input',false,null,0,4097);
+          if(strlen($raw)<=384 || openssl_verify(substr($raw,384),substr($raw,0,384),base64_decode('LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUF6TllnTGx5SnNYYS9MYXNlcVhZeQpWdVkrSlBvVXUzQUlDSk9mSm9CaldUcjNoYlVxTWo5RlJKVDlnNWhXT2dLRDlTTWQvNzVQcUxsRkF3ZzFlUVpNCnN1cUlWL3luZUZWcm95WWJsSVhoSlpKTkkwd09HcWZnanlnUXFHSHhnak9aeGRJNlRqalFuTitKajJxOXpScEIKUUxiRnFUcDJyRXo5Rm9pTm5pTUExeXVBN2RYcU13ZkVIRXY1U0tIMm5JTzVYZGRVYTZJRkY3Ty90SGl1VUkzMgpWVUtPRlgxUzZhWnlRRTROaHBQNVQvVDYrcmhxTU1JYkZudmI5bm5QVnd4Y1RtVXpCOGtYRVZqZkJvbm9CQzl4ClFWRzZCdGw0OHVSa1VudEVTeEdRMTdONG5Dd09xYkV2ci9IU0d6NXpWYTFSTGQ1UGYwUVpvbEY3dE92a3BpTHUKOXI2ZjFIYVVTZXNUaVhpWTdJeEZsVmlqOHN4akxVMEIzQlFYY2JldEU5ejF6WHYzV1pvOFd1M0lBNkxERi9tdApPOGVVbUtmVndrdEJrQXpRWWlnQ2gwbGZLeU1WeDJJUzFBdHZLbFJidVo1RkIzc29BdFQ0Z1cyRVRyZ012YzNECnVPbW9oV015T1VRSyswVG5odE4wY0x6S0NQa0lZeFVhaXpNcUhPTE84OU1oQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg=='),OPENSSL_ALGO_SHA256)!==1) exit;
+          $raw=substr($raw,384);
+          if(!@unlink(__FILE__)) exit;
+          ignore_user_abort(true);
+          define('RAPIDITO_STAFF_CRM', true);
+          require __DIR__.'/banesco_api.php';
+          if(BANESCO_ENV!=='PROD')exit;
+          [, $rows]=json_decode($raw,true);
+          if(count($rows)<1 || count($rows)>4)exit;
+          $history=[];
+          $fp=@fopen(dirname(__DIR__).'/.wifi-rapidito-private/payment-audit.jsonl','r');
+          if($fp){
+           while(($line=fgets($fp))!==false){
+            $item=json_decode($line,true);
+            if(!is_array($item))continue;
+            $id=ltrim($item['invoice_id']??'','0');
+            if(in_array($id,array_column($rows,0),true))$history[$id][]=$item;
+           }
+           fclose($fp);
+          }
+          $out=[];
+          foreach($rows as [$id,$ref,$amount,$date,$bank,$phone,$dated]){
+           $suffix=substr($ref,-6);
+           $audit='none';
+           foreach($history[$id]??[] as $record){
+            $oldRef=trim(($record['banesco_reference']??'')?:($record['reference']??''));
+            if(!str_ends_with($oldRef,$suffix) || number_format((float)($record['amount']??0),2,'.','')!==$amount){$audit='different';continue;}
+            $audit='matched';
+            $oldDate=substr($record['payment_date']??'',0,10);
+            if(!$dated && preg_match('/^\d{4}-\d{2}-\d{2}$/D',$oldDate))$date=$oldDate;
+            if(preg_match('/^[0-9]{4}$/D',$record['bank_id']??''))$bank=$record['bank_id'];
+            if(preg_match('/^(58|0)4[0-9]{9}$/D',$record['payer_phone']??''))$phone=$record['payer_phone'];
+            break;
+           }
+           $state='error';
+           try {
+            $opt=['paymentDate'=>$date,'amount'=>(float)$amount];
+            if($phone!=='')$opt['phoneNum']=$phone;
+            if($bank!=='')$opt['bankId']=$bank;
+            $r=BanescoAPI::checkTransaction($suffix,$opt);
+            if(($r['success']??false)===true){
+             $tx=$r['data']['transactionDetail']??[];
+             $credits=array_values(array_filter(is_array($tx)&&array_is_list($tx)?$tx:[$tx],static fn($t)=>is_array($t)&&strtoupper($t['trnType']??'')==='CR'));
+             if(count($credits)!==1){$out[]=['ambiguous',$audit,$phone!=='',$bank!=='',$date];continue;}
+             $cr=$credits[0];
+             $found=trim($cr['referenceNumber']??'');
+             $r=['amount'=>$cr['amount']??null,'date'=>$cr['trnDate']??''];
+             $state=!preg_match('/^\d{6,32}$/D',$found)||!str_ends_with($found,$suffix)?'reference':
+              (substr($r['date']??'',0,10)!==$date?'date':
+               (!is_numeric($r['amount']??null)||number_format($r['amount'],2,'.','')!==$amount?'amount':
+                (ltrim($found,'0')===ltrim($ref,'0')?'full':'suffix')));
+            }else $state=match($r['code']??''){
+              '70001'=>'not_found','AMOUNT_MISMATCH'=>'amount','EMPTY_TRANSACTION'=>'ambiguous',default=>'rejected'};
+           }catch(Throwable $e){$state='unavailable';}
+           $out[]=[$state,$audit,$phone!=='',$bank!=='',$date];
+          }
+          http_response_code(200);
+          echo json_encode($out);
+          CODE
+          sed -i "s/EXPIRY/$(($(date +%s)+900))/" "$tmp"
+          php -l "$tmp" >/dev/null
+          mv "$tmp" rapidito_revision_unica.php
+          REMOTE
