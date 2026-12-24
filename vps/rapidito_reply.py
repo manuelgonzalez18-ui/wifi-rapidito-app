@@ -1,6 +1,6 @@
 """Process signed billing replies. Only a validated portal request may register payment."""
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import hashlib
 import hmac
 import json
@@ -26,22 +26,64 @@ BANKS = {
 def fold(s):
     return ''.join(c for c in unicodedata.normalize('NFD',s.lower()) if not unicodedata.combining(c))
 
-def parse(body):
+MONTHS = "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split()
+
+def payment_date(value, today):
+    s = ' '.join(fold(value).split())
+    if s == 'hoy':
+        return today.isoformat()
+    match = re.fullmatch(r'(\d{1,2}) (?:de )?([a-z]+)(?: (?:de |del )?(\d{4}))?', s)
+    if match:
+        day, month, year = match.groups()
+        month = 'septiembre' if month == 'setiembre' else month
+        dt = datetime(int(year or today.year), MONTHS.index(month)+1, int(day)).date()
+        if not year and dt != today:
+            raise ValueError("ambiguous date")
+        return dt.isoformat()
+    pattern = '%Y-%m-%d' if re.match(r'^\d{4}-',s) else '%d/%m/%Y' if '/' in s else '%d-%m-%Y'
+    return datetime.strptime(s,pattern).date().isoformat()
+
+def split_fields(body):
+    # Merge standalone labels before applying positional fallback.
+    parts = [s.strip(' \t•') for s in re.split(r'[\r\n;]+|,\s+',body.replace('*','')) if s.strip()]
+    result=[]
+    pending=None
+    for line in parts:
+        line=re.sub(r'^[-•]\s+', '', line)
+        key,sep,val=line.partition(':')
+        name=fold(key.strip().rstrip('.'))
+        label=next((f for f,p in zip(FIELDS,LABELS) if re.fullmatch(p,name)),None)
+        if sep and not label:
+            label=next((f for f,p in zip(FIELDS,LABELS) if re.match('(?:'+p+r')\b',name)),None)
+            if not label: return []
+        if label:
+            if pending: return []
+            if not val.strip():
+                pending=label
+                continue
+            result.append((label,val.strip()))
+        elif pending:
+            result.append((pending,line))
+            pending=None
+        else:
+            match=re.fullmatch(r'(referencia|ref\.?|monto|telefono|fecha|titular|nombre|celular)\s*(?:#|-)?\s+(.+)',fold(line))
+            if match:
+                field=next(f for f,p in zip(FIELDS,LABELS) if re.fullmatch(p,match[1].rstrip('.')))
+                result.append((field,line[match.start(2):]))
+            else:
+                result.append((None,line))
+    return [] if pending else result
+
+def parse(body,today=None):
     if not isinstance(body,str) or len(body)>1500:
         return {}
-    lines = [s.strip(' \t•-') for s in re.split(r'[\n;]+',body.replace('*','')) if s.strip()]
-    out = {}
-    for n,line in enumerate(lines):
-        key,sep,val = line.partition(':')
-        if sep:
-            hits=[k for k,r in zip(FIELDS,LABELS) if re.match('(?:'+r+r')\b',fold(key.strip()))]
-            if len(hits)!=1:
-                return {}
-            field=hits[0]
-        elif len(lines)==6:
-            field,val=FIELDS[n],line
-        else:
-            return {}
+    today=today or datetime.now(timezone(timedelta(hours=-4))).date()
+    lines=split_fields(body)
+    out={}
+    for n,(field,val) in enumerate(lines):
+        if not field:
+            if len(lines)!=6: return {}
+            field=FIELDS[n]
         if field in out:
             return {}
         val=val.strip()
@@ -49,10 +91,9 @@ def parse(body):
             if not re.fullmatch(r"[^\W\d_]+(?:[ '\-]+[^\W\d_]+)+",val): return {}
         elif field=='date':
             try:
-                dt=datetime.strptime(val,'%Y-%m-%d' if re.match(r'^\d{4}-',val) else '%d/%m/%Y' if '/' in val else '%d-%m-%Y')
+                val=payment_date(val,today)
             except ValueError:
                 return {}
-            val=dt.date().isoformat()
         elif field=='phone':
             val=re.sub(r'[\s()+-]','',val)
             if not re.fullmatch(r'(58|0)?4\d{9}',val): return {}
@@ -101,7 +142,7 @@ async def handle(b,msg):
     sender=msg.get('from','')
     stamp=int(msg.get('timestamp',0))
     if not re.fullmatch(r'58[4]\d{9}',sender) or not -60<=now-stamp<3600: return
-    fields=parse(msg.get('text',{}).get('body',''))
+    fields=parse(msg.get('text',{}).get('body',''),datetime.fromtimestamp(stamp,timezone(timedelta(hours=-4))).date())
     if not fields: return
     key=hmac.digest(b.secret,sender.encode(),'sha256').hex()
     data=await asyncio.to_thread(collect,b.db,key,fields,now,stamp)
