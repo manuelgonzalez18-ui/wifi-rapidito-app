@@ -137,6 +137,31 @@ async def portal(payload,secret):
         r.raise_for_status()
         return r.json()['state']
 
+PAYMENT_GUIDE = """¡Hola! 👋 Con gusto te ayudamos a validar tu pago en *Wifi Rapidito*.
+
+📸 Primero, envíanos una foto o captura legible del *comprobante de pago* por este chat.
+
+Cuando te confirmemos que lo recibimos, envía estos datos en *un solo mensaje*, uno por línea y en este orden:
+
+1. Nombre completo del titular del servicio
+2. Fecha del pago (DD/MM/AAAA)
+3. Código del banco de origen (4 dígitos)
+4. Teléfono desde el que hiciste el Pago Móvil
+5. Monto exacto en Bs, con punto y dos decimales (ejemplo 23724.16)
+6. Últimos 6 dígitos de la referencia
+
+Escribe solo los datos, sin numerarlos. ¡Gracias! ⚡"""
+
+def wants_validation(body):
+    if not isinstance(body,str) or len(body)>240:
+        return False
+    s=' '.join(re.sub(r'[^a-z0-9]+',' ',fold(body)).split())
+    return bool(re.fullmatch(
+        r'(?:(?:hola|buenas|buenos dias|buen dia|buenas tardes|buenas noches|por favor) )*'
+        r'(?:(?:quiero|quisiera|necesito|deseo|me gustaria|como puedo|como hago para|me ayudan a|me puedes ayudar a) )?'
+        r'(?:validar|verificar|reportar|confirmar|validacion de) (?:(?:un|mi|el|este) )?pago(?: movil)?'
+        r'(?: (?:por favor|porfa|gracias))?',s))
+
 SUPPORT = """¡Hola! 👋 Gracias por escribir a *Wifi Rapidito*.
 
 Para reportar una falla de internet o solicitar un cambio de clave de tu Wi-Fi, contacta a *Soporte Técnico* por WhatsApp al *0424-2268245*.
@@ -164,22 +189,22 @@ def needs_support(body):
     network=r'\b(?:internet|inter|wifi|red|router|modem|onu|ont|conexion|servicio|senal|fibra|conectividad)\b'
     return bool(re.search(issue,s) and (re.search(network,s) or re.search(r'\b(?:falla|fallas|averia|mala senal|baja velocidad|perdida de paquetes)\b',s)))
 
-def reserve_support(db,key,now):
+def reserve_notice(db,key,now):
     with sqlite3.connect(db,timeout=5) as c:
         c.execute('BEGIN IMMEDIATE')
         c.execute('CREATE TABLE IF NOT EXISTS support_notice(k TEXT PRIMARY KEY, ts INTEGER)')
         c.execute('DELETE FROM support_notice WHERE ts<=?',(now-3600,))
         return c.execute('INSERT OR IGNORE INTO support_notice VALUES(?,?)',(key,now)).rowcount==1
 
-async def refer_support(b,sender,key,now):
-    if not await asyncio.to_thread(reserve_support,b.db,key,now):
+async def send_notice(b,sender,key,now,body):
+    if not await asyncio.to_thread(reserve_notice,b.db,key,now):
         return
     async with httpx.AsyncClient(headers={'Authorization':'Bearer '+b.token},timeout=15,follow_redirects=False) as client:
         response=await client.post(b.base+'1118845377970998/messages',json={
             'messaging_product':'whatsapp','to':sender,'type':'text',
-            'text':{'body':SUPPORT,'preview_url':False}})
+            'text':{'body':body,'preview_url':False}})
         response.raise_for_status()
-        print('COBROS support accepted',flush=True)
+        print('COBROS notice accepted',flush=True)
 
 
 async def handle(b,msg):
@@ -191,8 +216,12 @@ async def handle(b,msg):
     fields=parse(body,datetime.fromtimestamp(stamp,timezone(timedelta(hours=-4))).date())
     key=hmac.digest(b.secret,sender.encode(),'sha256').hex()
     if not fields:
-        if needs_support(body):
-            await refer_support(b,sender,key,now)
+        if wants_validation(body):
+            mid=msg.get('id') or str(stamp)
+            notice=hmac.digest(b.secret,('guide:'+key+':'+mid).encode(),'sha256').hex()
+            await send_notice(b,sender,notice,now,PAYMENT_GUIDE)
+        elif needs_support(body):
+            await send_notice(b,sender,key,now,SUPPORT)
         return
     data=await asyncio.to_thread(collect,b.db,key,fields,now,stamp)
     if not data: return
