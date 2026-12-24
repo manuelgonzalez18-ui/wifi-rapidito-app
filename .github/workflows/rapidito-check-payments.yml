@@ -49,59 +49,27 @@ jobs:
           import json,os,re,urllib.request,ast,pathlib
           def check(label, value):
               print("CHECK",label,int(bool(value)))
-          for name in ("bot_logic","bot_entry","bot_presentation"):
-              file=pathlib.Path("/app",name+".py")
-              if not file.is_file():
-                  check(name,False)
-                  continue
-              source=file.read_text()
-              tree=ast.parse(source)
-              funcs=[f for f in ast.walk(tree) if isinstance(f,(ast.FunctionDef,ast.AsyncFunctionDef))]
-              check(name+".payment_flow", any(f.name=="handle_payment_flow" for f in funcs))
-              for marker in ("handle_payment_flow","proxy_payments.php","banesco","registrar-pago","image","document","referencia","monto","phone_number_id","crminbox","comprobante","reportar un pago"):
-                  check(name+"."+marker,marker in source.lower())
-              for term in ("reportar pago","pago móvil","phoneNum","paymentDate","bankId","factura","usuario","proxy_payments.php","forma_pago","text","messages"):
-                  if term.lower() in source.lower():
-                      print("CHECK feature",name,term)
-              for node in ast.walk(tree):
-                  if isinstance(node,ast.Constant) and isinstance(node.value,str):
-                      for line in node.value.splitlines():
-                          if "pago" in line.lower() and "promesa" not in line.lower() and re.match(r"^\s*[*_ ]?[0-9]",line):
-                              print("CHECK payment_option",re.search("[0-9]",line)[0])
-          import socket
-          for domain in ("graph.facebook.com","wifirapidito.com"):
-              try:
-                  check(domain,socket.getaddrinfo(domain,443))
-              except OSError as e:
-                  print("CHECK dns",domain,e.errno)
-          phone=os.environ.get("META_PHONE_NUMBER_ID","")
-          token=os.environ.get("META_ACCESS_TOKEN","")
-          version=os.environ.get("META_GRAPH_VERSION","v23.0")
-          if phone.isdigit() and token and re.fullmatch(r"v[0-9]+[.][0-9]+",version):
-              try:
-                  req=urllib.request.Request("https://graph.facebook.com/"+version+"/"+phone+"?fields=display_phone_number",headers={"Authorization":"Bearer "+token})
-                  with urllib.request.urlopen(req,timeout=10) as resp:
-                      digits=re.sub(r"[^0-9]","",json.load(resp)["display_phone_number"])
-                  check("meta_ok",True)
-                  check("rapidito_number",digits.endswith("4242170398"))
-                  check("payments_number",digits.endswith("4242189621"))
-                  check("support_number",digits.endswith("4242268245"))
-              except urllib.error.HTTPError as error:
-                  print("CHECK meta_http",error.code)
-                  try:
-                      detail=json.load(error)["error"]
-                      print("CHECK meta_code",int(detail.get("code",0)),int(detail.get("error_subcode",0)))
-                  except Exception:
-                      pass
-              except Exception as error:
-                  print("CHECK meta_failure",type(error).__name__,type(getattr(error,"reason",None)).__name__,getattr(getattr(error,"reason",None),"errno",None))
-          else:
-              check("meta_config",False)
+          import httpx
+          version=os.getenv("META_GRAPH_VERSION","v23.0")
+          assert re.fullmatch(r"v[0-9]+[.][0-9]+",version)
+          def get(obj,path,fields):
+              assert obj.isdigit()
+              response=httpx.get("https://graph.facebook.com/"+version+"/"+obj+path,headers={"Authorization":"Bearer "+os.environ["META_ACCESS_TOKEN"]},params={"fields":fields} if fields else {},timeout=12)
+              print("CHECK",path or "account",response.status_code)
+              return response.json() if response.status_code==200 else {}
+          phone=os.environ["META_PHONE_NUMBER_ID"]
+          account=get(phone,"","whatsapp_business_account").get("whatsapp_business_account",{}).get("id") or os.getenv("META_WABA_ID","")
+          check("account_identified",account)
+          if account:
+              result=get(account,"/phone_numbers","id,display_phone_number")
+              numbers=result.get("data",[])
+              print("CHECK count",len(numbers))
+              check("more",result.get("paging",{}).get("next"))
+              check("bot_in_account",any(n["id"]==phone for n in numbers))
+              for label,suffix in [("payments","4242189621"),("support","4242268245"),("rapidito","4242170398")]:
+                  check(label,any(re.sub("[^0-9]","",n["display_phone_number"]).endswith(suffix) for n in numbers))
+              apps=get(account,"/subscribed_apps","").get("data",[])
+              print("CHECK app_count",len(apps))
+              check("crm_named",any("crminbox" in str(app).lower().replace(" ","") for app in apps))
           PY
-          docker logs --since 24h --tail 10000 "$target" 2>&1 | awk '
-          /RAPIDITO_META_SEND_ACCEPTED|graph.facebook.com.*messages.*20[01]|message_sent=true|meta_status=200/ {sent++}
-          /RAPIDITO_META_INBOUND|POST \/webhook.*200/ {inbound++}
-          /graph.facebook.com.*messages.*[45][0-9][0-9] / {failed++}
-          /proxy_payments.php.*200/ {portal++}
-          END {print "CHECK recent_http_matches meta_success inbound meta_errors portal",sent+0,inbound+0,failed+0,portal+0}'
           REMOTE
