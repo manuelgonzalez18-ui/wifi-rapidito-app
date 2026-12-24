@@ -57,19 +57,25 @@ jobs:
               response=httpx.get("https://graph.facebook.com/"+version+"/"+obj+path,headers={"Authorization":"Bearer "+os.environ["META_ACCESS_TOKEN"]},params={"fields":fields} if fields else {},timeout=12)
               print("CHECK",path or "account",response.status_code)
               return response.json() if response.status_code==200 else {}
-          phone=os.environ["META_PHONE_NUMBER_ID"]
-          account=get(phone,"","whatsapp_business_account").get("whatsapp_business_account",{}).get("id") or os.getenv("META_WABA_ID","")
-          check("account_identified",account)
-          if account:
-              result=get(account,"/phone_numbers","id,display_phone_number")
-              numbers=result.get("data",[])
-              print("CHECK count",len(numbers))
-              check("more",result.get("paging",{}).get("next"))
-              check("bot_in_account",any(n["id"]==phone for n in numbers))
-              for label,suffix in [("payments","4242189621"),("support","4242268245"),("rapidito","4242170398")]:
-                  check(label,any(re.sub("[^0-9]","",n["display_phone_number"]).endswith(suffix) for n in numbers))
-              apps=get(account,"/subscribed_apps","").get("data",[])
-              print("CHECK app_count",len(apps))
-              check("crm_named",any("crminbox" in str(app).lower().replace(" ","") for app in apps))
+          phone="1118845377970998"
+          def matches(n):
+              return re.sub("[^0-9]","",n.get("display_phone_number",""))=="584242189621"
+          check("phone_matches",matches(get(phone,"","display_phone_number")))
+          def subscriptions(waba):
+              apps=get(waba,"/subscribed_apps","")
+              if "data" not in apps: return set()
+              print("CHECK app_count",len(apps["data"]))
+              check("crm",any("crminbox" in str(a).lower().replace(" ","") for a in apps["data"]))
+              return {a.get("whatsapp_business_api_data",{}).get("id") for a in apps["data"]}-{None}
+          botapps=subscriptions(os.environ["META_WABA_ID"])
+          for idx,waba in enumerate(["1795935021400440","2136859483823540"]):
+              print("CHECK candidate",idx)
+              numbers=get(waba,"/phone_numbers","display_phone_number,id").get("data",[])
+              if any(matches(n) for n in numbers):
+                  check("number_confirmed",True)
+                  check("profile_matches",any(n.get("id")==phone for n in numbers if matches(n)))
+                  apps=subscriptions(waba)
+                  if apps and botapps: check("shared_app",apps & botapps)
+                  break
           PY
           REMOTE
