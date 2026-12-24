@@ -46,11 +46,26 @@ jobs:
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
           "${remote[@]}" "bash -se -- $target" <<'REMOTE'
           target="$1"
-          set -eo pipefail
-          docker logs --since 2026-12-24T13:22:15Z "$target" 2>&1 | awk '
-          /COBROS request accepted/{ok++}
-          /COBROS manual review/{err=1}
-          /lookaside.fbsbx.com.*200 OK/{media++}
-          /1118845377970998.messages/{send=1}
-          END {print "CHECK media,send,accepted,error,single",(media>0),send+0,(ok>0),err+0,(media==1 && ok==1)}'
+          docker exec "$target" python -c "import importlib.util; print('CHECK crypto',bool(importlib.util.find_spec('cryptography')))"
           REMOTE
+      - name: Verify portal deployment host
+        env:
+          HOST: ${{ secrets.HOSTINGER_HOST }}
+          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
+          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$KEY"
+          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
+          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
+          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
+          echo "CHECK $fingerprint"
+          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
+          "${portal[@]}" bash -se <<'ENDPHP'
+          cd ~/domains/wifirapidito.com/public_html
+          php -r 'echo "CHECK PHP ",PHP_VERSION," ",(int)extension_loaded("sodium")," ",(int)extension_loaded("curl"),"\n";'
+          for f in banesco_api.php payment_audit_lib.php proxy_payments.php crm_payment_lib.php validated_payments.php; do
+            test -f "$f" && echo "CHECK $f $(sha256sum "$f" | cut -d' ' -f1)" || echo "CHECK missing $f"
+          done
+          ENDPHP
