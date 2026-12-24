@@ -91,11 +91,11 @@ jobs:
             archive=""
             while IFS= read -r candidate; do
               [ -n "$candidate" ] || continue
-              if tar -xOf "$candidate" banesco_api.php 2>/dev/null | grep -q 'BANESCO_API_PROD'; then
+              if tar -xOf "$candidate" banesco_api.php 2>/dev/null | grep 'BANESCO_API_PROD' >/dev/null; then
                 archive="$candidate"
                 break
               fi
-            done < <(find "$BACKUPS" -maxdepth 1 -type f \( -name 'payment-stack-*.tar.gz' -o -name 'portal-backend-*.tar.gz' \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | cut -d' ' -f2-)
+            done <<< "$(find "$BACKUPS" -maxdepth 1 -type f \( -name 'payment-stack-*.tar.gz' -o -name 'portal-backend-*.tar.gz' \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | cut -d' ' -f2-)"
 
             test -n "$archive" || { echo 'No production Banesco backup found.'; exit 1; }
             legacy="$(mktemp)"
