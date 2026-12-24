@@ -49,16 +49,19 @@ jobs:
           import json,os,re,urllib.request,ast,pathlib
           def check(label, value):
               print("CHECK",label,int(bool(value)))
-          for name in ("bot_logic","bot_entry","bot_presentation"):
-              source=pathlib.Path("/app",name+".py").read_text()
-              tree=ast.parse(source)
-              for field in ("phone_number_id","display_phone_number","metadata","image","document","X-Hub-Signature-256","messages"):
-                  if any(isinstance(n,ast.Constant) and n.value==field for n in ast.walk(tree)):
-                      print("CHECK",name,field)
-              for f in ast.walk(tree):
-                  if isinstance(f,(ast.FunctionDef,ast.AsyncFunctionDef)):
-                      vals={n.value for n in ast.walk(f) if isinstance(n,ast.Constant) and type(n.value)==str}
-                      if "messages" in vals:
-                          print("CHECK handler",name,"metadata" in vals,"phone_number_id" in vals,"image" in vals)
+          import shutil
+          for k in ['META_APP_SECRET','WHATSAPP_APP_SECRET','APP_SECRET','META_VERIFY_TOKEN','META_APP_ID','META_WABA_ID','META_PHONE_NUMBER_ID']:
+              check(k,os.getenv(k))
+          for k in ['tesseract','pdftotext']:check(k,shutil.which(k))
+          for name in ('bot_entry','bot_logic','bot_presentation'):
+              tree=ast.parse(pathlib.Path('/app',name+'.py').read_text())
+              for f in tree.body:
+                  if isinstance(f,(ast.FunctionDef,ast.AsyncFunctionDef)) and re.search('webhook|mensaje|message|recibir|health|signature',f.name):
+                      print('CHECK',name,f.name,[x.arg for x in f.args.args])
+              print('CHECK',name,[x.targets[0].id for x in tree.body if isinstance(x,ast.Assign) and isinstance(x.targets[0],ast.Name) and x.targets[0].id in ('app','api')])
           PY
+          for name in nginx apache2 caddy; do if systemctl is-active --quiet "$name"; then echo CHECK "$name"; fi; done
+          docker inspect -f '{{range .Mounts}}CHECK mount {{.Destination}} {{end}}' "$target"
+          docker exec "$target" python -c 'import pathlib,re;print("CHECK entry",re.findall(r"[a-z_]+:app|[a-z_]+[.]py",pathlib.Path("/proc/1/cmdline").read_text()))'
+          if command -v tesseract; then echo CHECK OCR; fi
           REMOTE
