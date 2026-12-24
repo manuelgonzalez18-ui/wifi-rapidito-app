@@ -37,18 +37,18 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - uses: actions/checkout@v4
-        with:
-          ref: e211fa1ec3a34cba2f1e72848f59bf175036f94d
-          persist-credentials: false
       - name: Stage and validate signed billing handler
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
           target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          cd vps
+          for file in rapidito_cobros.py subscribe_cobros.py; do
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/vps/$file?ref=e211fa1ec3a34cba2f1e72848f59bf175036f94d" > "$file"
+          done
           echo '91d07f679790c7103e19ec4c9f0d5846301a3a603ac85445b0efe33c3afbae85  rapidito_cobros.py' | sha256sum -c -
           echo 'f05b59a40111990d9e2a9d914941a4bf8a88ec456382874ac6eac577edab8031  subscribe_cobros.py' | sha256sum -c -
           for file in rapidito_cobros.py subscribe_cobros.py; do
