@@ -13,7 +13,7 @@ class Replies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parse("Nombre: Cliente Prueba\nMonto: 1234.50"),{'holder':'Cliente Prueba','amount':'1234.50'})
     async def test_gate(self):
         now=int(time.time())
-        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.portal',new_callable=AsyncMock,return_value='submitted') as fake:
+        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.portal',new_callable=AsyncMock,return_value='submitted') as fake, patch('vps.rapidito_reply.send_notice',new_callable=AsyncMock) as notice:
             b=Billing(b'key','dummy','v23.0',d+'/db')
             Path(d+'/portal-key').write_bytes(b'a'*64)
             sender='584140000000'
@@ -26,6 +26,7 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             fake.assert_not_awaited()
             await asyncio.gather(*(b.process(msg,None) for i in range(3)))
             fake.assert_awaited_once()
+            self.assertIn(RESULTS['submitted'],notice.await_args.args)
 
     def test_natural(self):
         today=datetime(2026,12,24).date()
@@ -164,3 +165,38 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             get.assert_awaited_with('clientes/13/')
             for replies in [[suspended]*3,[dict(id_servicio=14,estado='Activo')],[httpx.ReadTimeout('timeout')]*3]:
                 self.assertIn('Solicitamos',await activation_note(AsyncMock(side_effect=replies),'13'))
+
+    async def test_fallbacks(self):
+        with tempfile.TemporaryDirectory() as d, patch('httpx.AsyncClient.post',new_callable=AsyncMock) as post, patch('vps.rapidito_reply.portal',new_callable=AsyncMock) as bank:
+            post.return_value=httpx.Response(200,request=httpx.Request('POST','https://example.invalid'))
+            b=Billing(b'key','fake','v23.0',d+'/db')
+            now=int(time.time())
+            sender='584140000000'
+            async def say(body):
+                await b.process({'from':sender,'id':'test','type':'text','timestamp':str(now),'text':{'body':body}},None)
+            await say('Hola')
+            await say('Buenos días')
+            post.assert_awaited_once()
+            self.assertEqual(post.await_args.kwargs['json']['text']['body'],MENU)
+            await say('Ya pagué')
+            self.assertEqual(post.await_args.kwargs['json']['text']['body'],PAYMENT_GUIDE)
+            key=hmac.digest(b.secret,sender.encode(),'sha256').hex()
+            reserve(b.db,key,'mid','file',now)
+            await say('No entiendo cómo mandar la referencia')
+            self.assertEqual(post.await_args.kwargs['json']['text']['body'],READY)
+            await say('Gracias')
+            self.assertEqual(post.await_count,3)
+            bank.assert_not_awaited()
+
+    async def test_unreadable_image(self):
+        with tempfile.TemporaryDirectory() as d, patch('httpx.AsyncClient.post',new_callable=AsyncMock) as post:
+            post.return_value=httpx.Response(200,request=httpx.Request('POST','https://example.invalid'))
+            b=Billing(b'key','fake','v23.0',d+'/db')
+            async def route(req):
+                return httpx.Response(200,json={'url':'https://lookaside.fbsbx.com/media','mime_type':'image/bmp'})
+            async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as client:
+                msg={'type':'image','image':{'id':'123'},'from':'584140000000','timestamp':str(int(time.time())),'id':'fake'}
+                await b.process(msg,client)
+                await b.process(msg,client)
+            post.assert_awaited_once()
+            self.assertIn('No pude identificar',post.await_args.kwargs['json']['text']['body'])
