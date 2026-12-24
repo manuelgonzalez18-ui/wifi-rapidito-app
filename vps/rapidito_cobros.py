@@ -91,6 +91,15 @@ class Billing:
         self.lock = asyncio.Semaphore(2)
         self.tasks = set()
 
+    async def image_help(self,sender,now):
+        if __package__:
+            from .rapidito_reply import send_notice
+        else:
+            from rapidito_reply import send_notice
+        key=hmac.digest(self.secret,sender.encode(),"sha256").hex()
+        await send_notice(self,sender,"media:"+key,now,
+            "No pude identificar un comprobante de pago exitoso en el archivo. Si deseas reportar un pago, envía una captura clara y completa con monto y referencia. Si es una falla o un cambio de clave, escribe *soporte técnico*.")
+
     async def process(self, msg, client):
         kind = msg.get("type")
         if kind == "text":
@@ -112,20 +121,20 @@ class Billing:
         if (urlparse(url).scheme!="https" or urlparse(url).netloc!="lookaside.fbsbx.com"
                 or mime not in ("image/jpeg","image/png","application/pdf")
                 or int(meta.get("file_size",0))>MAX_FILE):
-            return
+            return await self.image_help(sender,now)
         buf = bytearray()
         async with client.stream("GET",url) as r:
             r.raise_for_status()
             async for chunk in r.aiter_bytes():
                 if len(buf)+len(chunk)>MAX_FILE:
-                    return
+                    return await self.image_help(sender,now)
                 buf.extend(chunk)
         digest = hashlib.sha256(buf).hexdigest()
         if meta.get("sha256") not in (digest,base64.b64encode(bytes.fromhex(digest)).decode()):
             return
         text = await asyncio.to_thread(read_media,bytes(buf),mime)
         if not receipt(text) or re.search(r"rechazad|fallid|no pasó|no paso|pendiente|reversad|cancelad",item.get("caption",""),re.I):
-            return
+            return await self.image_help(sender,now)
         def key(value):
             return hmac.digest(self.secret,value.encode(),"sha256").hex()
         if not await asyncio.to_thread(reserve,self.db,key(sender),key(mid),digest,now):
