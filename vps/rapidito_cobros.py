@@ -90,6 +90,7 @@ class Billing:
         self.base = "https://graph.facebook.com/"+version+"/"
         self.lock = asyncio.Semaphore(2)
         self.tasks = set()
+        self.pending = {}
 
     async def image_help(self,sender,now):
         if __package__:
@@ -137,8 +138,17 @@ class Billing:
             return await self.image_help(sender,now)
         def key(value):
             return hmac.digest(self.secret,value.encode(),"sha256").hex()
-        if not await asyncio.to_thread(reserve,self.db,key(sender),key(mid),digest,now):
+        if not await asyncio.to_thread(reserve,self.db,key(sender),key(mid),digest,int(msg["timestamp"])):
             return
+        caption=item.get('caption','')
+        if caption:
+            if __package__:
+                from .rapidito_reply import parse,handle,receipt_parts,CARACAS,datetime
+            else:
+                from rapidito_reply import parse,handle,receipt_parts,CARACAS,datetime
+            day=datetime.fromtimestamp(int(msg['timestamp']),CARACAS).date()
+            if parse(caption,day) or receipt_parts(caption,day):
+                return await handle(self,dict(msg,type='text',text={'body':caption}))
         result = await client.post(self.base+PHONE+"/messages",json={
             "messaging_product":"whatsapp","to":sender,"type":"text","text":{"body":REQUEST}})
         result.raise_for_status()
@@ -154,7 +164,18 @@ class Billing:
                 print("COBROS manual review",type(e).__name__,flush=True)
 
     def submit(self,msg):
-        task = asyncio.create_task(self.worker(msg))
+        sender=msg.get('from','')
+        previous=self.pending.get(sender)
+        async def ordered():
+            try:
+                if previous is not None:
+                    await previous
+                await self.worker(msg)
+            finally:
+                if self.pending.get(sender) is asyncio.current_task():
+                    self.pending.pop(sender,None)
+        task = asyncio.create_task(ordered())
+        self.pending[sender]=task
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
