@@ -5,7 +5,6 @@ on:
     branches: [diagnostico/rapidito-pagos-meta]
     paths:
       - '.github/workflows/rapidito-check-payments.yml'
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,23 +14,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Validate Wifi Rapidito Bot app with Meta
+      - name: Configure SSH for the existing Rapidito VPS
+        shell: bash
         env:
-          SIGNING: ${{ secrets.META_APP_SECRET }}
+          VPS_HOST: ${{ secrets.BOT_VPS_HOST }}
+          VPS_SSH_KEY_B64: ${{ secrets.BOT_VPS_SSH_KEY_B64 }}
+          VPS_PORT_RAW: ${{ secrets.BOT_VPS_PORT }}
         run: |
-          python3 - <<'PY'
-          import os,re,sys,http.client,json
-          secret=os.environ.get("SIGNING","").strip()
-          if not re.fullmatch("[a-fA-F0-9]{32}",secret):
-              sys.exit("CHECK missing_or_invalid_secret_format")
-          print("CHECK secret_present")
-          app="2181944315901015"
-          conn=http.client.HTTPSConnection("graph.facebook.com",timeout=15)
-          conn.request("GET","/v23.0/app?fields=id",headers={"Authorization":"Bearer "+app+"|"+secret})
-          response=conn.getresponse()
-          obj=json.loads(response.read())
-          print("CHECK meta_http",response.status,obj.get("error",{}).get("code",0))
-          if obj.get("id")!=app:
-              sys.exit("CHECK app_not_verified")
-          print("CHECK correct_app")
-          PY
+          set -euo pipefail
+          test -n "$VPS_HOST"
+          test -n "$VPS_SSH_KEY_B64"
+          VPS_PORT="$(printf '%s' "$VPS_PORT_RAW" | tr -d '[:space:]')"
+          if ! [[ "$VPS_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$VPS_PORT" -lt 1 ] || [ "$VPS_PORT" -gt 65535 ]; then VPS_PORT=22; fi
+          mkdir -p ~/.ssh
+          printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 --decode > ~/.ssh/rapidito_vps
+          chmod 600 ~/.ssh/rapidito_vps
+          ssh-keygen -y -f ~/.ssh/rapidito_vps >/dev/null
+          ssh-keyscan -T 10 -t ed25519 -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          echo "RAPIDITO_HOST=$VPS_HOST" >> "$GITHUB_ENV"
+          echo "RAPIDITO_PORT=$VPS_PORT" >> "$GITHUB_ENV"
+
+      - name: Check VPS and prepare document readers
+        run: |
+          set -euo pipefail
+          echo CHECK hostkey "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)"
+          ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST" 'bash -s' <<'REMOTE'
+          set -eu
+          target="$(docker ps --filter publish=5000 --format '{{.Names}}' | head -n 1)"
+          test -n "$target"
+          if [ "$target" = bot_backend ]; then echo CHECK primary; else echo CHECK fallback; fi
+          if getent hosts graph.facebook.com >/dev/null; then echo CHECK host_dns_ok; fi
+          docker exec "$target" python -c 'import os,pathlib;print("CHECK paths",os.getcwd(),pathlib.Path("/app/bot_presentation.py").is_file(),os.getuid())'
+          docker exec "$target" sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends tesseract-ocr tesseract-ocr-eng poppler-utils util-linux >/dev/null; for i in setpriv prlimit tesseract pdftotext; do command -v "$i" | sed "s/^/CHECK /"; done'
+          REMOTE
