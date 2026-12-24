@@ -335,7 +335,7 @@ try {
             throw new Exception("Banesco: " . $banescoResponse['message']);
         }
 
-        if (getenv('RAPIDITO_CRM_ENABLED') === '1') reserveVerifiedTransfer($datos['factura_id'], ($banescoResponse['refNum'] ?? '') ?: $datos['referencia'], $fechaBanesco, 'portal');
+        if ((function_exists('rapiditoCrmEnabled') && rapiditoCrmEnabled())) reserveVerifiedTransfer($datos['factura_id'], ($banescoResponse['refNum'] ?? '') ?: $datos['referencia'], $fechaBanesco, 'portal');
         // Banesco OK -> Usamos registrar-pago con accion=1
         $resultado = registrarPagoAutorizado(
              $datos['factura_id'],

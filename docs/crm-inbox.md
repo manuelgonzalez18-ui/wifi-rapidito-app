@@ -1,12 +1,12 @@
 # Pagos móviles desde CRM Inbox
 
-La función está desactivada por defecto. El personal de finanzas revisa los datos en **Finanzas → Pagos validados → CRM Inbox**. Puede copiar los campos del chat o elegir un evento de la bandeja. El enlace abre el comprobante original en CRM Inbox. No se descargan archivos ni se envían mensajes a los clientes. No hay OCR.
+El módulo se habilita en los dos dominios HTTPS de producción cuando están presentes los archivos CRM y el directorio de auditoría permite escritura. El receptor de eventos requiere además una clave privada. El personal de finanzas revisa los datos en **Finanzas → Pagos validados → CRM Inbox**. Puede copiar los campos del chat o elegir un evento de la bandeja. El enlace abre el comprobante original en CRM Inbox. No se descargan archivos ni se envían mensajes a los clientes. No hay OCR.
 
 ## Instalación
 
 1. Publicar juntos el frontend y los PHP del cambio sobre el mismo origen HTTPS que usa la sesión de personal. El despliegue parcial de payment-stack-repair por sí solo no incluye los archivos CRM. Verificar PHP 8.1+, cURL, sesiones y el permiso de finanzas o de administrador. No habilitar el módulo en un servidor con versiones parciales.
 2. Verificar que el directorio de auditoría .wifi-rapidito-private esté fuera de la raíz pública, sea persistente y tenga permisos exclusivos del servidor. Todos los procesos de registro deben compartir ese directorio y respetar flock. Usar un solo servidor si no se garantiza el bloqueo compartido. Mantener la configuración existente de WispHub y Banesco en el servidor. El registro de personal requiere BANESCO_ENV=PROD.
-3. Configurar RAPIDITO_CRM_ENABLED=1 en PHP únicamente tras verificar los permisos, la moneda de total_cobrado y que el código 16749 corresponde a Transferencia Bancaria. Con la opción habilitada el proxy existente también reserva las transferencias validadas antes de enviarlas a WispHub. Para desactivar todo el módulo retirar la opción.
+3. Para otros entornos configurar RAPIDITO_CRM_ENABLED=1 en PHP únicamente tras verificar los permisos, la moneda de total_cobrado y que el código 16749 corresponde a Transferencia Bancaria. Con la opción habilitada el proxy existente también reserva las transferencias validadas antes de enviarlas a WispHub. Para desactivar todo el módulo configurar RAPIDITO_CRM_ENABLED=0.
 4. Para recibir eventos generar RAPIDITO_CRM_WEBHOOK_KEY con al menos 32 bytes aleatorios y guardar el mismo valor en el emisor seguro. Configurar un POST HTTPS a /crm_inbox.php con el encabezado X-Rapidito-Key y contenido JSON. Si el plan de CRM Inbox no permite personalizar encabezados y campos, usar un adaptador de confianza o la carga manual. No incluir claves en el enlace ni en el navegador.
 
 ## Ejemplo ficticio de evento

@@ -5,6 +5,19 @@ function paymentAuditPrivateDir() {
     return $dir;
 }
 
+function rapiditoCrmEnabled() {
+    $flag = getenv('RAPIDITO_CRM_ENABLED');
+    if ($flag === false) {
+        if (!in_array($_SERVER['HTTP_HOST'] ?? '', ['wifirapidito.com', 'www.wifirapidito.com'], true)
+            || empty($_SERVER['HTTPS']) || $_SERVER['HTTPS'] === 'off') return false;
+    } elseif ($flag !== '1') return false;
+    foreach (['crm_staff.php','crm_payment_lib.php','crm_inbox.php'] as $module) {
+        if (!is_readable(__DIR__ . '/' . $module)) return false;
+    }
+    $dir = paymentAuditPrivateDir();
+    return is_dir($dir) && is_writable($dir) && !is_link($dir);
+}
+
 function paymentAuditStorePath() {
     return paymentAuditPrivateDir() . '/payment-audit.jsonl';
 }

@@ -6,7 +6,7 @@ header('Content-Type: application/json; charset=UTF-8');
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('X-Content-Type-Options: nosniff');
 
-define('VALIDATED_PAYMENTS_VERSION', '1.2-real-client-invoice-fallback');
+define('VALIDATED_PAYMENTS_VERSION', '1.3-crm-inbox');
 
 function vpRespond($status, $payload) {
     http_response_code($status);
@@ -14,11 +14,14 @@ function vpRespond($status, $payload) {
     exit;
 }
 
+require_once __DIR__ . '/payment_audit_lib.php';
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['health'])) {
-    vpRespond(200, ['status' => 'ready', 'version' => VALIDATED_PAYMENTS_VERSION]);
+    vpRespond(200, ['status' => 'ready', 'version' => VALIDATED_PAYMENTS_VERSION,
+        'crm_enabled' => function_exists('rapiditoCrmEnabled') && rapiditoCrmEnabled(),
+        'crm_key_configured' => strlen((string)getenv('RAPIDITO_CRM_WEBHOOK_KEY')) >= 32]);
 }
 
-require_once __DIR__ . '/payment_audit_lib.php';
+
 require_once __DIR__ . '/config_wisphub.php';
 
 if (!in_array($_SERVER['REQUEST_METHOD'], ['GET', 'POST'], true)) {
@@ -508,7 +511,7 @@ foreach ($payments as $row) {
 }
 
 vpRespond(200, [
-    'crm_enabled' => getenv('RAPIDITO_CRM_ENABLED') === '1',
+    'crm_enabled' => (function_exists('rapiditoCrmEnabled') && rapiditoCrmEnabled()),
     'payments' => array_slice($payments, 0, $limit),
     'count' => count($payments),
     'historical_days' => $days,

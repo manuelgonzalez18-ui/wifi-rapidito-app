@@ -5,7 +5,7 @@ require_once __DIR__ . '/crm_payment_lib.php';
 header('Cache-Control: no-store');
 header('Content-Type: application/json');
 $key = (string)getenv('RAPIDITO_CRM_WEBHOOK_KEY');
-if (getenv('RAPIDITO_CRM_ENABLED') !== '1' || strlen($key) < 32 ||
+if (!function_exists('rapiditoCrmEnabled') || !rapiditoCrmEnabled() || strlen($key) < 32 ||
     empty($_SERVER['HTTPS']) || $_SERVER['HTTPS'] === 'off' ||
     $_SERVER['REQUEST_METHOD'] !== 'POST' ||
     !hash_equals($key, $_SERVER['HTTP_X_RAPIDITO_KEY'] ?? '')) {

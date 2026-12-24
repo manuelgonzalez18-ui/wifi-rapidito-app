@@ -24,7 +24,7 @@ function crmBank($fields) {
     ]));
 }
 
-if (getenv('RAPIDITO_CRM_ENABLED') !== '1') vpRespond(404, ['error'=>'Integración CRM desactivada.']);
+if (!function_exists('rapiditoCrmEnabled') || !rapiditoCrmEnabled()) vpRespond(404, ['error'=>'Integración CRM desactivada.']);
 if (!$secure || ($_SERVER['HTTP_ORIGIN'] ?? '') !== 'https://' . $_SERVER['HTTP_HOST']
     || ($_SERVER['HTTP_X_RAPIDITO_CRM'] ?? '') !== '1'
     || !str_starts_with($_SERVER['CONTENT_TYPE'] ?? '', 'application/json')) {
