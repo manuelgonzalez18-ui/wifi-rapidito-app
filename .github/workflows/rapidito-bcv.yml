@@ -11,9 +11,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Fetch payment files from the exact revision
+        run: |
+          git init -q
+          git fetch --depth=1 --no-recurse-submodules "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout "$GITHUB_SHA" -- public/rapidito_service.php public/crm_inbox.php public/crm_payment_lib.php tests/wa.php
       - name: Test rate and bank guards
         run: |
           php -l public/crm_inbox.php
