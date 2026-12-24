@@ -290,7 +290,27 @@ async def promise_invoice(get,holder,sender):
         or str(f['estado']).strip().lower() not in ('pendiente de pago','pendiente','1')
         or any(v for k,v in f.items() if 'promesa' in k.lower())):
         return None,REVIEW
-    return invoice,None
+    return (invoice,sid),None
+
+async def service_state(get,sid):
+    service=await get(f'clientes/{sid}/')
+    if str(service.get('id_servicio'))!=sid:
+        return None
+    return str(service.get('estado','')).strip().lower()
+
+async def activation_note(get,sid):
+    for delay in (0,2,5):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            status=await service_state(get,sid)
+        except (httpx.HTTPError,ValueError,AttributeError):
+            continue
+        if status=='activo':
+            return '✅ WispHub confirmó que tu servicio está activo.'
+        if status!='suspendido':
+            break
+    return 'Solicitamos la reactivación de tu servicio. Si sigues sin conexión en unos minutos, solicita ayuda en este chat. No necesitas repetir la promesa.'
 
 def promise_store(db,key,action,now):
     with sqlite3.connect(db,timeout=6) as c:
@@ -312,15 +332,20 @@ async def register_promise(b,sender,holder,due,today):
         async def get(path):
             r=await client.get('https://api.wisphub.app/api/'+path,headers={'Authorization':'Api-Key '+os.environ['WISPHUB_API_KEY'],'Accept':'application/json'})
             return r.raise_for_status().json()
-        invoice,reason=await promise_invoice(get,holder,sender)
+        target,reason=await promise_invoice(get,holder,sender)
         if reason:
             return reason
+        invoice,sid=target
+        status=await service_state(get,sid)
+        if status not in ('activo','suspendido'):
+            return REVIEW
+        activate=status=='suspendido'
         if today!=datetime.now(CARACAS).date() or today.day<13 or not today<=due<=promise_limit(today):
             return CLOSED
         lock=hmac.digest(b.secret,('promise:'+invoice).encode(),'sha256').hex()
         if not await asyncio.to_thread(promise_store,b.db,lock,'submit',int(time.time())):
             return 'Ya recibimos una solicitud para esta factura. Para verificar su estado, solicita atención de un asesor.'
-        r=await client.post(PROMISE_URL,json={'id_factura':int(invoice),'fecha_limite':due.isoformat(),'accion':0,'comentarios':'Promesa solicitada por WhatsApp'})
+        r=await client.post(PROMISE_URL,json={'id_factura':int(invoice),'fecha_limite':due.isoformat(),'accion':int(activate),'comentarios':'Promesa solicitada por WhatsApp'})
         if r.status_code==423:
             return 'Tu servicio tiene una restricción temporal para nuevas promesas. Solicita atención de un asesor para consultar los detalles.'
         if r.status_code not in (200,201):
@@ -332,7 +357,8 @@ async def register_promise(b,sender,holder,due,today):
             return REVIEW
         if not (result.get('id_promesa') or result.get('id') or result.get('success') is True or r.status_code==201):
             return REVIEW
-        return f'✅ WispHub registró tu promesa de pago para el *{due:%d/%m/%Y}*. Recuerda pagar a más tardar ese día y enviarnos tu comprobante. ¡Gracias por tu compromiso!'
+        note=await activation_note(get,sid) if activate else ''
+        return f'✅ WispHub registró tu promesa de pago para el *{due:%d/%m/%Y}*. {note} Recuerda pagar a más tardar ese día y enviarnos tu comprobante. ¡Gracias por tu compromiso!'
 
 async def promise_chat(b,msg,sender,key,body,now,stamp):
     today=datetime.fromtimestamp(now,CARACAS).date()
