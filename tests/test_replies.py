@@ -52,3 +52,23 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload['to'],msg['from'])
             self.assertIn('https://wa.me/584242268245',payload['text']['body'])
             bank.assert_not_awaited()
+
+    def test_validation_intent(self):
+        for text in ['Quiero validar un pago','Hola, quisiera validar mi pago.','¿Cómo puedo verificar el pago?', 'Validar pago','Buenas tardes, necesito reportar un pago móvil por favor']:
+            self.assertTrue(wants_validation(text),text)
+        for text in [BODY,'No quiero validar un pago','Ya validé mi pago','quiero cambiar la clave','no tengo internet','cuánto debo','quiero pagar']:
+            self.assertFalse(wants_validation(text),text)
+
+    async def test_payment_guide(self):
+        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.collect') as collect_mock, patch('httpx.AsyncClient.post',new_callable=AsyncMock) as post:
+            post.return_value=httpx.Response(200,request=httpx.Request('POST','https://example.invalid'))
+            b=Billing(b'key','fake','v23.0',d+'/db')
+            msg={'id':'example','from':'584140000000','type':'text','timestamp':str(int(time.time())),'text':{'body':'quiero validar un pago'}}
+            await asyncio.gather(*(b.process(msg,None) for _ in range(3)))
+            post.assert_awaited_once()
+            payload=post.await_args.kwargs['json']
+            self.assertEqual(payload['to'],msg['from'])
+            self.assertEqual(payload['text']['body'],PAYMENT_GUIDE)
+            for word in ['comprobante','titular','Fecha','banco','Teléfono','23724.16','6 dígitos']:
+                self.assertIn(word,PAYMENT_GUIDE)
+            collect_mock.assert_not_called()
