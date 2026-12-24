@@ -35,6 +35,10 @@ jobs:
           echo "RAPIDITO_HOST=$VPS_HOST" >> "$GITHUB_ENV"
           echo "RAPIDITO_PORT=$VPS_PORT" >> "$GITHUB_ENV"
 
+      - name: Check signature configuration
+        env:
+          SIGNING_READY: ${{ secrets.META_APP_SECRET != '' }}
+        run: echo CHECK signing_ready "$SIGNING_READY"
       - name: Inspect server and WhatsApp health without modifying anything
         shell: bash
         run: |
@@ -45,20 +49,9 @@ jobs:
           test -n "$target"
           if [ "$target" = bot_backend ]; then echo CHECK primary; else echo CHECK fallback; fi
           if getent hosts graph.facebook.com >/dev/null; then echo CHECK host_dns_ok; fi
-          docker exec -i "$target" python -B - <<'PY'
-          import json,os,re,urllib.request,ast,pathlib
-          def check(label, value):
-              print("CHECK",label,int(bool(value)))
-          for k in os.environ:
-              if re.fullmatch('[A-Z_]{2,48}',k) and ('SECRET' in k or 'SIGNATURE' in k): check(k,os.getenv(k))
-          tree=ast.parse(pathlib.Path('/app/bot_logic.py').read_text())
-          for f in tree.body:
-              if getattr(f,'name','')=='verify_meta_signature':
-                  print("CHECK",sorted({n.id for n in ast.walk(f) if isinstance(n,ast.Name) and n.id.isupper()}))
-              if getattr(f,'name','')=='recibir_mensaje':
-                  print("CHECK",sorted({n.value for n in ast.walk(f) if isinstance(n,ast.Constant) and isinstance(n.value,str) and n.value.startswith('/')}))
-          PY
-          docker ps --format '{{.Names}}' | grep -Ei 'nginx|traefik|caddy|proxy|webhook|apache' | sed 's/^/CHECK proxy /' || true
-          docker inspect -f 'CHECK working {{.Config.WorkingDir}} restart {{.HostConfig.RestartPolicy.Name}}' "$target"
-          for file in /opt/rapidito/.env /opt/wifi-rapidito/.env; do if test -f "$file" && grep -qE '^(META|WHATSAPP)_APP_SECRET=.+' "$file"; then echo CHECK app_configured; fi; done
+          docker inspect -f 'CHECK compose {{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$target"
+          dir="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$target")"
+          if [ -n "$dir" ] && [ -f "$dir/.env" ] && grep -Eq '^META_APP_SECRET=[0-9a-fA-F]{32}$' "$dir/.env"; then echo CHECK configured_in_project; fi
+          docker exec "$target" sh -c 'echo CHECK base; grep ^ID= /etc/os-release | sed "s/^/CHECK /"; id -u | sed "s/^/CHECK uid /"'
+          docker ps --format '{{.Names}} {{.Ports}}' | grep -E ':443->|:80->' | cut -d' ' -f1 | sed 's/^/CHECK web /' || true
           REMOTE
