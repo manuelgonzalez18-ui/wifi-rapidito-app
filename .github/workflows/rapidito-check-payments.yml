@@ -32,25 +32,29 @@ jobs:
           ssh-keyscan -t ed25519 -T 10 -p 65002 -H "$HOSTINGER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
 
           ssh-keygen -lf ~/.ssh/known_hosts | grep -F 'SHA256:+rRMtVcw' >/dev/null
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/hostinger_diag -p 65002 "$HOSTINGER_USER@$HOSTINGER_HOST" 'cd "$HOME/domains/wifirapidito.com/.wifi-rapidito-private" && php -d display_errors=0' <<'PHP'
-          <?php
-          date_default_timezone_set('America/Caracas');
-          $f=fopen('payment-audit.jsonl','r');
-          if(!$f || !flock($f,LOCK_SH))exit(1);
-          $any=false;
-          $today=false;
-          while(($line=fgets($f))!==false){
-              if(trim($line)==='')continue;
-              $x=json_decode($line,true);
-              if(!is_array($x))exit(1);
-              if(($x['source']??'')!=='crminbox'||($x['banesco_status']??'')!=='validated')continue;
-              $any=true;
-              $t=strtotime($x['created_at']??'');
-              if(!$t)exit(1);
-              if(date('Y-m-d',$t)===date('Y-m-d'))$today=true;
-          }
-          if(!feof($f))exit(1);
-          fclose($f);
-          echo 'CHECK CRM_VALIDATED ',($any?'yes':'no'),PHP_EOL;
-          echo 'CHECK CRM_VALIDATED_TODAY ',($today?'yes':'no'),PHP_EOL;
-          PHP
+          remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/hostinger_diag -p 65002 "$HOSTINGER_USER@$HOSTINGER_HOST")
+          for name in crm_inbox.php crm_payment_lib.php; do
+            curl -fsSL "https://raw.githubusercontent.com/manuelgonzalez18-ui/wifi-rapidito-app/5dfb33a2b11a7531d6d3e6dec3908006ad2e2b6e/public/$name" -o "$name"
+          done
+          echo 'ccad7fe22a58045308ef7574c9f5fca0bcc21eb9cc9aa4c978247b82df66757e  crm_inbox.php' | sha256sum -c -
+          echo 'bc8aa8395871e205ff4775d830089f5e28c98740d013cd6a0f981efd711d5496  crm_payment_lib.php' | sha256sum -c -
+          tar cf - crm_inbox.php crm_payment_lib.php | "${remote[@]}" 'set -eu; umask 077; cd "$HOME/domains/wifirapidito.com/.wifi-rapidito-private"; mkdir "crm-'$GITHUB_RUN_ID'"; cd "crm-'$GITHUB_RUN_ID'"; tar xf -'
+          "${remote[@]}" "bash -se -- $GITHUB_RUN_ID" <<'REMOTE'
+          set -eu
+          umask 077
+          cd "$HOME/domains/wifirapidito.com/public_html"
+          b="../.wifi-rapidito-private/crm-$1"
+          test -r ../.wifi-rapidito-private/wa-service.php
+          echo 'cbb42c980132db0d5b94a79c40044bfb68020882e4f662e8ec8b68ce1d05d42a  crm_inbox.php' | sha256sum -c -
+          echo 'fca3ab835a14f8d783f9203d88126ab8e91df77ee656caedd9131dc61b1e6df1  crm_payment_lib.php' | sha256sum -c -
+          for name in crm_payment_lib.php crm_inbox.php; do
+            php -l "$b/$name"
+            cp -p "$name" "$b/$name.old"
+            chmod --reference="$name" "$b/$name"
+          done
+          trap 'cp -p "$b/crm_inbox.php.old" crm_inbox.php; cp -p "$b/crm_payment_lib.php.old" crm_payment_lib.php' ERR
+          mv "$b/crm_payment_lib.php" .
+          mv "$b/crm_inbox.php" .
+          test "$(curl -sS -X POST --max-time 12 -o /dev/null -w '%{http_code}' https://www.wifirapidito.com/crm_inbox.php)" = 403
+          echo 'CHECK installed'
+          REMOTE
