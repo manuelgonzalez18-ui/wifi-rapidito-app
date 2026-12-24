@@ -1,28 +1,43 @@
 <?php
 // Private library. All balances and account identifiers are sourced from WispHub.
-function waPhone($raw) {
-    $digits=preg_replace('/[^0-9]/','',(string)$raw);
-    return preg_match('/^(?:0|58)?4[0-9]{9}$/D',$digits) ? '58'.substr($digits,-10) : '';
-}
 function waName($raw) {
-    return mb_strtolower(trim(preg_replace('/\s+/u',' ',(string)$raw)),'UTF-8');
+    $name=mb_strtolower(trim(preg_replace('/\s+/u',' ',(string)$raw)),'UTF-8');
+    // Accept accent differences, but keep ñ distinct from n.
+    return strtr(str_replace(["\u{0301}","\u{0308}"],'', $name),
+        ['á'=>'a','é'=>'e','í'=>'i','ó'=>'o','ú'=>'u','ü'=>'u']);
 }
-function waFind($sender,$holder,$fetch) {
-    $found=[];
-    foreach (['0','58',''] as $prefix) {
-        $list=$fetch('clientes/?telefono='.$prefix.substr($sender,-10).'&limit=100');
-        crmCheck(isset($list['results']) && empty($list['next']) && count($list['results'])<100,'directory');
+
+function waFind($holder,$fetch) {
+    $target=waName($holder);
+    crmCheck(preg_match("/^\\p{L}+(?:[ '-]\\p{L}+)+$/uD",$target),'holder');
+    $seen=[];
+    $found=null;
+    $count=null;
+    // A filtered search can omit accent variants or hide a namesake.
+    for ($page=0;$page<40;$page++) {
+        $offset=count($seen);
+        $list=$fetch('clientes/?limit=300&offset='.$offset);
+        $count ??= $list['count']??null;
+        crmCheck(is_int($count) && $count>0 && ($list['count']??null)===$count
+            && is_array($list['results']??null) && count($list['results'])>0,'directory');
         foreach ($list['results'] as $row) {
-            if (waPhone($row['telefono']??'')!==$sender || waName($row['nombre']??'')!==waName($holder)) continue;
-            $id=(string)$row['id_servicio'];
-            crmCheck(preg_match('/^[1-9][0-9]{0,14}$/D',$id),'service');
-            $found[$id]=true;
+            $id=(string)($row['id_servicio']??'');
+            crmCheck(preg_match('/^[1-9][0-9]{0,14}$/D',$id) && !isset($seen[$id])
+                && array_key_exists('nombre',$row),'directory');
+            $seen[$id]=true;
+            if(waName($row['nombre'])!==$target)continue;
+            crmCheck($found===null,'ambiguous');
+            $found=$id;
         }
+        if(count($seen)===$count && empty($list['next'])){
+            crmCheck($found!==null,'not_found');
+            return $found;
+        }
+        crmCheck(count($seen)<$count && !empty($list['next']),'directory');
     }
-    crmCheck(count($found)===1,'ambiguous');
-    return (string)array_key_first($found);
+    throw new DomainException('directory');
 }
-function waDue($id,$sender,$holder,$fetch) {
+function waDue($id,$holder,$fetch) {
     $rows=$fetch("clientes/$id/saldo/")['facturas']??[];
     crmCheck(count($rows)===1 && is_numeric($rows[0]['total']) && (float)$rows[0]['total']===25.0,'balance');
     $invoice=(string)$rows[0]['id'];
@@ -31,7 +46,7 @@ function waDue($id,$sender,$holder,$fetch) {
     $c=$f['cliente'];
     crmCheck((string)$f['id_factura']===$invoice && count($f['articulos'])===1
         && (string)$f['articulos'][0]['servicio']['id_servicio']===$id
-        && waName($holder)===waName($c['nombre']) && waPhone($c['telefono'])===$sender
+        && waName($holder)===waName($c['nombre'])
         && !empty($c['usuario']) && empty($f['referencia']) && empty($f['pagos']) && empty($f['id_pago'])
         && is_numeric($f['total']) && (float)$f['total']===25.0
         && empty($f['forma_pago']) && is_numeric($f['total_cobrado']??0)
@@ -39,7 +54,25 @@ function waDue($id,$sender,$holder,$fetch) {
         && in_array(strtolower(trim((string)$f['estado'])),['pendiente de pago','pendiente','1'],true),'invoice mismatch');
     return [$invoice,$c['usuario'],$c['nombre']];
 }
-function waRegister($data,$fetch,$credit,$reserve,$register,$audit) {
+function waRegister(...$args) {
+    try {
+        $state=waProcess(...$args);
+        waTrace($state);
+        return $state;
+    } catch (Throwable $e) {
+        $reason=$e->getMessage();
+        waTrace(in_array($reason,['holder','directory','not_found','ambiguous','balance','invoice mismatch',
+            'rate or amount','changed','bank','bank details','ambiguous credit','audit'],true)
+            ? $reason : 'review');
+        throw $e;
+    }
+}
+function waTrace($code) {
+    if(defined('RAPIDITO_STAFF_CRM') && function_exists('paymentAuditPrivateDir')) {
+        @file_put_contents(paymentAuditPrivateDir().'/wa-stages.log',time().' '.$code.PHP_EOL,FILE_APPEND|LOCK_EX);
+    }
+}
+function waProcess($data,$fetch,$credit,$reserve,$register,$audit) {
     $sender=$data['sender'];
     crmCheck(preg_match('/^584[0-9]{9}$/D',$sender) && preg_match('/^[0-9]{6}$/D',$data['reference'])
         && preg_match('/^[0-9]{1,10}\.[0-9]{2}$/D',$data['amount']),'format');
@@ -56,11 +89,13 @@ function waRegister($data,$fetch,$credit,$reserve,$register,$audit) {
         && $published->getTimestamp()<=time()+300 && $published->getTimestamp()>=time()-96*3600
         && $fields['date']===$today->format('Y-m-d')
         && number_format(25*$price,2,'.','')===$fields['amount'],'rate or amount');
-    $sid=waFind($sender,$fields['holder'],$fetch);
-    $before=waDue($sid,$sender,$fields['holder'],$fetch);
+    $sid=waFind($fields['holder'],$fetch);
+    $before=waDue($sid,$fields['holder'],$fetch);
     [$invoice,$user,$name]=$before;
+    waTrace('invoice_ok');
     $ref=crmVerifyCredit($fields,$credit($fields));
-    crmCheck(waDue($sid,$sender,$fields['holder'],$fetch)===$before,'changed');
+    waTrace('bank_ok');
+    crmCheck(waDue($sid,$fields['holder'],$fetch)===$before,'changed');
     $reserve($invoice,$ref,$fields['date'],'whatsapp_bot');
     $result=$register($invoice,$fields['reference'],$fields['date'],16749,$fields['amount'],$user);
     crmCheck(($result['success']??false)===true,'unconfirmed');
