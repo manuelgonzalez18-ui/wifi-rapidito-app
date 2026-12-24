@@ -72,3 +72,71 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             for word in ['comprobante','titular','Fecha','banco','Teléfono','23724.16','6 dígitos']:
                 self.assertIn(word,PAYMENT_GUIDE)
             collect_mock.assert_not_called()
+
+    def test_promise_dates(self):
+        for d in (1,5,12):
+            self.assertEqual(promise_prompt(datetime(2027,1,d).date()),CLOSED)
+        for date,end in [('2026-12-13','2027-01-05'),('2026-12-31','2027-01-05'),('2028-02-29','2028-03-05'),('2027-04-30','2027-05-05')]:
+            today=datetime.fromisoformat(date).date()
+            self.assertEqual(promise_limit(today).isoformat(),end)
+            self.assertIn(promise_limit(today).strftime('%d/%m/%Y'),promise_prompt(today))
+        today=datetime(2026,12,13).date()
+        for text in ['Ana Pérez\n05/01/2027','Ana Pérez para el 5','Titular: Ana Pérez\nFecha: 5 de enero','Ana Pérez, 05/01']:
+            self.assertEqual(promise_details(text,today),('Ana Pérez',promise_limit(today)))
+        for text in ['06/01/2027','12/12/2026','32/12/2026','05/01/2028','31/02/2027']:
+            self.assertIsNone(promise_details('Ana Pérez\n'+text,today))
+        self.assertTrue(wants_promise('Hola, quiero una promesa de pago'))
+        self.assertFalse(wants_promise('ya tengo una promesa de pago'))
+
+    async def test_promise_checks(self):
+        c=dict(id_servicio=13,nombre='Ana Pérez',telefono='04140000000')
+        f=dict(id_factura=99,cliente=c,articulos=[dict(servicio=c)],estado='Pendiente de pago')
+        async def check(bills,clients=None):
+            rows=clients or [c]
+            get=AsyncMock(side_effect=[dict(count=len(rows),results=rows),dict(facturas=bills),f])
+            return (await promise_invoice(get,'Ana Perez','584140000000'))[0]
+        bill=dict(id=99)
+        self.assertEqual(await check([bill]),'99')
+        self.assertIsNone(await check([]))
+        self.assertIsNone(await check([bill,bill]))
+        self.assertIsNone(await check([bill],[dict(c,telefono='04120000000')]))
+        self.assertIsNone(await check([bill],[c,dict(c,id_servicio=14)]))
+        f['estado']='Pagada'
+        self.assertIsNone(await check([bill]))
+
+    async def test_promise_chat(self):
+        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.register_promise',new_callable=AsyncMock,return_value='ok') as register:
+            b=Billing(b'key','fake','v23.0',d+'/db')
+            async def say(text,day=13):
+                now=int(datetime(2026,12,day,11,tzinfo=CARACAS).timestamp())
+                return await promise_chat(b,{},'584140000000','x',text,now,now)
+            self.assertEqual(await say('Promesa de pago',12),CLOSED)
+            self.assertIsNone(await say('Ana Perez\n05/01/2027'))
+            self.assertIn('titular',await say('Promesa de pago'))
+            self.assertIn('DD/MM/AAAA',await say('Ana Perez\n06/01/2027'))
+            register.assert_not_awaited()
+            await asyncio.gather(*(say('Ana Perez\n05/01/2027') for _ in range(3)))
+            register.assert_awaited_once()
+
+    async def test_promise_registration(self):
+        from unittest.mock import patch
+        today=datetime(2026,12,31,tzinfo=CARACAS)
+        due=promise_limit(today.date())
+        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.datetime') as clock, patch('vps.rapidito_reply.promise_invoice',new_callable=AsyncMock) as find, patch('httpx.AsyncClient.post',new_callable=AsyncMock) as post:
+            clock.now.return_value=today
+            b=Billing(b'key','fake','v23.0',d+'/db')
+            async def submit():
+                return await register_promise(b,'584140000000','Ana Perez',due,today.date())
+            find.return_value=('99',None)
+            post.return_value=httpx.Response(201,json={'id_factura':99,'fecha_limite':'2027-01-05'})
+            self.assertIn('05/01/2027',await submit())
+            self.assertIn('Ya recibimos',await submit())
+            post.assert_awaited_once()
+            self.assertEqual(post.await_args.kwargs['json']['fecha_limite'],'2027-01-05')
+            self.assertEqual(post.await_args.kwargs['json']['accion'],0)
+            find.return_value=('100',None)
+            post.return_value=httpx.Response(423)
+            self.assertIn('restricción',await submit())
+            find.return_value=('101',None)
+            post.return_value=httpx.Response(200,json={'error':'invalid'})
+            self.assertEqual(await submit(),REVIEW)
