@@ -47,7 +47,7 @@ jobs:
           "${remote[@]}" "bash -se -- $target" <<'REMOTE'
           target="$1"
           set -eo pipefail
-          docker logs --since 2026-12-24T13:20:59Z "$target" 2>&1 | awk '
+          docker logs --since 2026-12-24T13:22:15Z "$target" 2>&1 | awk '
           /COBROS request accepted/{ok++}
           /COBROS manual review/{err=1}
           /lookaside.fbsbx.com.*200 OK/{media++}
