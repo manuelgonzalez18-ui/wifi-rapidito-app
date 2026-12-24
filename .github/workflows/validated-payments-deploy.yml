@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - 'public/validated_payments.php'
+      - 'public/crm_*.php'
+      - 'tests/crm.php'
       - 'public/payment_audit_lib.php'
       - 'public/proxy_payments.php'
       - 'src/pages/Staff/ValidatedPayments.jsx'
@@ -13,6 +15,8 @@ on:
     branches: [main]
     paths:
       - 'public/validated_payments.php'
+      - 'public/crm_*.php'
+      - 'tests/crm.php'
       - 'public/payment_audit_lib.php'
       - 'public/proxy_payments.php'
       - 'src/pages/Staff/ValidatedPayments.jsx'
@@ -35,6 +39,8 @@ jobs:
         run: |
           set -euo pipefail
           php -l public/validated_payments.php
+          for file in public/crm_*.php; do php -l "$file"; done
+          php tests/crm.php
           php -l public/payment_audit_lib.php
           php -l public/proxy_payments.php
 
@@ -65,11 +71,18 @@ jobs:
         run: |
           set -euo pipefail
           REMOTE_BASE="/home/$HOSTINGER_USER/domains/wifirapidito.com/public_html"
-          scp -i ~/.ssh/hostinger_validated_payments -P 65002 \
-            public/validated_payments.php \
-            "$HOSTINGER_USER@$HOSTINGER_HOST:$REMOTE_BASE/validated_payments.php.next"
+          files=(crm_payment_lib.php crm_staff.php crm_inbox.php validated_payments.php)
+          for file in "${files[@]}"; do
+            scp -i ~/.ssh/hostinger_validated_payments -P 65002 \
+              "public/$file" "$HOSTINGER_USER@$HOSTINGER_HOST:$REMOTE_BASE/next-$file"
+          done
           ssh -i ~/.ssh/hostinger_validated_payments -p 65002 "$HOSTINGER_USER@$HOSTINGER_HOST" \
-            "php -l '$REMOTE_BASE/validated_payments.php.next' >/dev/null && mv '$REMOTE_BASE/validated_payments.php.next' '$REMOTE_BASE/validated_payments.php'"
+            "cd '$REMOTE_BASE' && bash -se" <<'REMOTE'
+          set -euo pipefail
+          files=(crm_payment_lib.php crm_staff.php crm_inbox.php validated_payments.php)
+          for file in "${files[@]}"; do php -l "next-$file" >/dev/null; done
+          for file in "${files[@]}"; do mv "next-$file" "$file"; done
+          REMOTE
 
       - name: Verify public endpoint health
         if: github.event_name == 'push'
@@ -78,7 +91,7 @@ jobs:
           set -euo pipefail
           for attempt in {1..12}; do
             HEALTH="$(curl -fsS -H 'Cache-Control: no-cache' "https://wifirapidito.com/validated_payments.php?health=$GITHUB_SHA" 2>/dev/null || true)"
-            if grep -q '1.2-real-client-invoice-fallback' <<<"$HEALTH"; then
+            if grep -q '1.3-crm-inbox' <<<"$HEALTH"; then
               echo 'Validated payments endpoint verified.'
               exit 0
             fi

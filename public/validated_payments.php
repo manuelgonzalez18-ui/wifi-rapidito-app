@@ -6,7 +6,7 @@ header('Content-Type: application/json; charset=UTF-8');
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('X-Content-Type-Options: nosniff');
 
-define('VALIDATED_PAYMENTS_VERSION', '1.2-real-client-invoice-fallback');
+define('VALIDATED_PAYMENTS_VERSION', '1.3-crm-inbox');
 
 function vpRespond($status, $payload) {
     http_response_code($status);
@@ -14,14 +14,17 @@ function vpRespond($status, $payload) {
     exit;
 }
 
+require_once __DIR__ . '/payment_audit_lib.php';
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['health'])) {
-    vpRespond(200, ['status' => 'ready', 'version' => VALIDATED_PAYMENTS_VERSION]);
+    vpRespond(200, ['status' => 'ready', 'version' => VALIDATED_PAYMENTS_VERSION,
+        'crm_enabled' => function_exists('rapiditoCrmEnabled') && rapiditoCrmEnabled(),
+        'crm_key_configured' => strlen((string)getenv('RAPIDITO_CRM_WEBHOOK_KEY')) >= 32]);
 }
 
-require_once __DIR__ . '/payment_audit_lib.php';
+
 require_once __DIR__ . '/config_wisphub.php';
 
-if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
+if (!in_array($_SERVER['REQUEST_METHOD'], ['GET', 'POST'], true)) {
     vpRespond(405, ['error' => 'Método no permitido.']);
 }
 
@@ -142,7 +145,7 @@ function vpFetchJson($url) {
         CURLOPT_TIMEOUT => 25,
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_SSL_VERIFYHOST => 2,
-        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_FOLLOWLOCATION => !defined('RAPIDITO_STAFF_CRM'),
         CURLOPT_MAXREDIRS => 3,
         CURLOPT_ENCODING => '',
     ]);
@@ -436,6 +439,12 @@ function vpEnrichPayment($payment, $candidate) {
     return $payment;
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    define('RAPIDITO_STAFF_CRM', true);
+    require __DIR__ . '/crm_staff.php';
+    exit;
+}
+
 $days = 30;
 $limit = max(1, min(5000, (int)($_GET['limit'] ?? 2000)));
 $cutoff = strtotime('-' . $days . ' days');
@@ -445,7 +454,7 @@ if (is_file($path)) {
     foreach (array_reverse(@file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []) as $line) {
         $row = json_decode($line, true);
         if (!is_array($row)) continue;
-        if (!in_array(($row['source'] ?? ''), ['portal','whatsapp_bot'], true)) continue;
+        if (!in_array(($row['source'] ?? ''), ['portal','whatsapp_bot','crminbox'], true)) continue;
         $ts = vpTimestamp($row);
         if ($ts === false || $ts < $cutoff) continue;
         $payments[] = $row;
@@ -490,18 +499,19 @@ foreach ($payments as $index => $payment) {
     if (!empty($payments[$index]['client_resolved'])) $resolvedCount++;
     $payments[$index]['source_label'] = ($payments[$index]['source'] ?? '') === 'whatsapp_bot'
         ? 'Asistente Virtual Rapidito'
-        : 'Portal de Autogestión';
+        : ($payment['source'] === 'crminbox' ? 'CRM Inbox' : 'Portal de Autogestión');
 }
 
 usort($payments, fn($a, $b) => (vpTimestamp($b) ?: 0) <=> (vpTimestamp($a) ?: 0));
 
-$sourceCounts = ['portal' => 0, 'whatsapp_bot' => 0];
+$sourceCounts = ['portal' => 0, 'whatsapp_bot' => 0, 'crminbox' => 0];
 foreach ($payments as $row) {
     $source = $row['source'] ?? '';
     if (isset($sourceCounts[$source])) $sourceCounts[$source]++;
 }
 
 vpRespond(200, [
+    'crm_enabled' => (function_exists('rapiditoCrmEnabled') && rapiditoCrmEnabled()),
     'payments' => array_slice($payments, 0, $limit),
     'count' => count($payments),
     'historical_days' => $days,
