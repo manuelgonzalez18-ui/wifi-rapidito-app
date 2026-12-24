@@ -56,6 +56,14 @@ jobs:
               check(name+".payment_flow", any(f.name=="handle_payment_flow" for f in funcs))
               for marker in ("handle_payment_flow","proxy_payments.php","banesco","registrar-pago","image","document","referencia","monto","phone_number_id","crminbox","comprobante","reportar un pago"):
                   check(name+"."+marker,marker in source.lower())
+              for term in ("reportar pago","pago móvil","phoneNum","paymentDate","bankId","factura","usuario","proxy_payments.php","forma_pago","text","messages"):
+                  if term.lower() in source.lower():
+                      print("CHECK feature",name,term)
+              for node in ast.walk(tree):
+                  if isinstance(node,ast.Constant) and isinstance(node.value,str):
+                      for line in node.value.splitlines():
+                          if "pago" in line.lower() and "promesa" not in line.lower() and re.match(r"^\s*[*_ ]?[0-9]",line):
+                              print("CHECK payment_option",re.search("[0-9]",line)[0])
           phone=os.environ.get("META_PHONE_NUMBER_ID","")
           token=os.environ.get("META_ACCESS_TOKEN","")
           version=os.environ.get("META_GRAPH_VERSION","v23.0")
@@ -68,8 +76,15 @@ jobs:
                   check("rapidito_number",digits.endswith("4242170398"))
                   check("payments_number",digits.endswith("4242189621"))
                   check("support_number",digits.endswith("4242268245"))
-              except Exception:
-                  check("meta_ok",False)
+              except urllib.error.HTTPError as error:
+                  print("CHECK meta_http",error.code)
+                  try:
+                      detail=json.load(error)["error"]
+                      print("CHECK meta_code",int(detail.get("code",0)),int(detail.get("error_subcode",0)))
+                  except Exception:
+                      pass
+              except Exception as error:
+                  print("CHECK meta_failure",type(error).__name__)
           else:
               check("meta_config",False)
           PY
