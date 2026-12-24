@@ -49,33 +49,16 @@ jobs:
           import json,os,re,urllib.request,ast,pathlib
           def check(label, value):
               print("CHECK",label,int(bool(value)))
-          import httpx
-          version=os.getenv("META_GRAPH_VERSION","v23.0")
-          assert re.fullmatch(r"v[0-9]+[.][0-9]+",version)
-          def get(obj,path,fields):
-              assert obj.isdigit()
-              response=httpx.get("https://graph.facebook.com/"+version+"/"+obj+path,headers={"Authorization":"Bearer "+os.environ["META_ACCESS_TOKEN"]},params={"fields":fields} if fields else {},timeout=12)
-              print("CHECK",path or "account",response.status_code)
-              return response.json() if response.status_code==200 else {}
-          phone="1118845377970998"
-          def matches(n):
-              return re.sub("[^0-9]","",n.get("display_phone_number",""))=="584242189621"
-          check("phone_matches",matches(get(phone,"","display_phone_number")))
-          def subscriptions(waba):
-              apps=get(waba,"/subscribed_apps","")
-              if "data" not in apps: return set()
-              print("CHECK app_count",len(apps["data"]))
-              check("crm",any("crminbox" in str(a).lower().replace(" ","") for a in apps["data"]))
-              return {a.get("whatsapp_business_api_data",{}).get("id") for a in apps["data"]}-{None}
-          botapps=subscriptions(os.environ["META_WABA_ID"])
-          for idx,waba in enumerate(["1795935021400440","2136859483823540"]):
-              print("CHECK candidate",idx)
-              numbers=get(waba,"/phone_numbers","display_phone_number,id").get("data",[])
-              if any(matches(n) for n in numbers):
-                  check("number_confirmed",True)
-                  check("profile_matches",any(n.get("id")==phone for n in numbers if matches(n)))
-                  apps=subscriptions(waba)
-                  if apps and botapps: check("shared_app",apps & botapps)
-                  break
+          for name in ("bot_logic","bot_entry","bot_presentation"):
+              source=pathlib.Path("/app",name+".py").read_text()
+              tree=ast.parse(source)
+              for field in ("phone_number_id","display_phone_number","metadata","image","document","X-Hub-Signature-256","messages"):
+                  if any(isinstance(n,ast.Constant) and n.value==field for n in ast.walk(tree)):
+                      print("CHECK",name,field)
+              for f in ast.walk(tree):
+                  if isinstance(f,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                      vals={n.value for n in ast.walk(f) if isinstance(n,ast.Constant) and type(n.value)==str}
+                      if "messages" in vals:
+                          print("CHECK handler",name,"metadata" in vals,"phone_number_id" in vals,"image" in vals)
           PY
           REMOTE
