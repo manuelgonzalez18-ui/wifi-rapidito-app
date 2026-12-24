@@ -31,7 +31,20 @@ jobs:
           portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
           "${portal[@]}" bash -se <<'ENDPHP'
           cd ~/domains/wifirapidito.com/public_html
-          cd ../.wifi-rapidito-private
-          if test -f wa-once-516043.pem; then unlink wa-once-516043.pem; fi
-          test ! -e wa-once-516043.pem && echo CHECK temporary_key_removed
+          php -d display_errors=0 <<'PHP' 2>/dev/null
+          <?php
+          $dir='../.wifi-rapidito-private/';
+          foreach(['payment-audit.jsonl','transfer-claims.jsonl'] as $file){
+              $found=false;
+              if(file_exists($dir.$file)){
+                  $fp=fopen($dir.$file,'r');
+                  if(!$fp)exit(1);
+                  while(($line=fgets($fp))!==false){
+                      $row=json_decode($line,true);
+                      if(($row['source']??'')==='whatsapp_bot' && strtotime($row['created_at'])>=strtotime('2026-12-24T14:28:00Z') && strtotime($row['created_at'])<strtotime('2026-12-24T14:32:00Z')) $found=true;
+                  }
+              }
+              echo "CHECK $file ".(int)$found."\n";
+          }
+          PHP
           ENDPHP
