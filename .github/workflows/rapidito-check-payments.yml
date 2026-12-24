@@ -53,9 +53,28 @@ jobs:
           portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
           "${portal[@]}" bash -se <<'ENDPHP'
           cd ~/domains/wifirapidito.com/public_html
-          umask 077
-          cd ../.wifi-rapidito-private
-          test ! -e wa-once-516043.pem
-          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out wa-once-516043.pem 2>/dev/null
-          openssl pkey -in wa-once-516043.pem -pubout -outform DER | base64 | sed 's/^/CHECK PUBLIC /'
+          php -d display_errors=0 <<'PHP' 2>/dev/null
+          <?php
+          $_SERVER['REQUEST_METHOD']='POST';
+          $_SERVER['HTTP_HOST']='www.wifirapidito.com';
+          $_SERVER['HTTPS']='on';
+          define('RAPIDITO_STAFF_CRM',true);
+          require_once 'proxy_payments.php';
+          require_once 'crm_payment_lib.php';
+          require_once 'banesco_api.php';
+          require_once '../.wifi-rapidito-private/wa-service.php';
+          function getR($path) {
+           $ch=curl_init(str_starts_with($path,'https:')?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
+           curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,CURLOPT_HTTPHEADER=>str_starts_with($path,'https:')?[]:['Authorization: Api-Key '.WISPHUB_TOKEN,'Accept: application/json']]);
+           $r=json_decode(curl_exec($ch),true);
+           if(curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($r)) throw new RuntimeException('query failed');
+           return $r;
+          }
+          
+          umask(0077);
+          $dir=paymentAuditPrivateDir();
+          crmCheck(BANESCO_ENV==='PROD' && rapiditoCrmEnabled(),'config');
+          $rate=getR('https://ve.dolarapi.com/v1/dolares/oficial');
+          echo "CHECK published monthly price ".number_format(25*$rate['promedio'],2,'.','')."\n";
+          PHP
           ENDPHP
