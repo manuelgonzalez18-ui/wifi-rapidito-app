@@ -87,10 +87,15 @@ jobs:
            info('detail',$r,$keys);
            info('saldo',$saldo['facturas'][0]??[],$keys);
            echo "CHECK match ".(int)($f['cliente']['nombre']===$r['nombre']).' '.(int)($f['cliente']['usuario']===$r['usuario']).' '.(int)isset($saldo['facturas'][0]).' '.(int)($r['telefono']===$f['cliente']['telefono']).' '.(int)($f['saldo']==$f['total']).' '.(int)empty($f['referencia']).' '.(int)empty($f['fecha_pago'])."\n";
+           $keys.=' nombres apellidos datos_personales informacion_personal perfil datos_cliente detalle_cliente usuario_servicio saldo_actual cantidad valor precio precio_unitario descripcion';
+           info('detail-more',$r,$keys);info('item-more',$f['articulos'][0],$keys);
+           $a=$saldo['facturas'][0]; $f2=getR('facturas/'.$a['id'].'/');
+           echo "CHECK saldoFacts ".(int)($a['id']==$f2['id_factura']).' '.(int)($a['total']==$f2['total']).' '.(int)($f2['total']==25).' '.(int)($f2['total']==0).' '.(int)($f2['total_cobrado']==0).' '.(int)($f2['articulos'][0]['servicio']['id_servicio']==$sid).' '.(int)($f2['estado']==1).' '.(int)($f2['estado']==='Pendiente de pago')."\n";
            foreach(['search','nombre','telefono'] as $k){
-           $cc=getR('clientes/?'.$k.'='.rawurlencode($k==='telefono'?$r['telefono']:$r['nombre']).'&limit=100');
+           $cc=getR('clientes/?'.$k.'='.rawurlencode($k==='telefono'?$f['cliente']['telefono']:$f['cliente']['nombre']).'&limit=100');
            echo "CHECK $k ".(int)in_array($sid,array_column($cc['results'],'id_servicio')).' '.(int)empty($cc['next'])."\n";
            }
+           echo "CHECK user ".(int)!empty($f['cliente']['telefono']).' '.(int)!empty($f['cliente']['nombre']).' '.(int)!empty($f['cliente']['usuario'])."\n";
            break;
           }
           PHP
