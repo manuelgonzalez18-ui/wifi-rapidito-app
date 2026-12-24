@@ -37,44 +37,55 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Stage and validate signed billing handler
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Activate verified routing with rollback
         shell: bash
         run: |
           set -euo pipefail
           remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
           target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          for file in rapidito_cobros.py subscribe_cobros.py; do
-            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/vps/$file?ref=e211fa1ec3a34cba2f1e72848f59bf175036f94d" > "$file"
-          done
-          echo '91d07f679790c7103e19ec4c9f0d5846301a3a603ac85445b0efe33c3afbae85  rapidito_cobros.py' | sha256sum -c -
-          echo 'f05b59a40111990d9e2a9d914941a4bf8a88ec456382874ac6eac577edab8031  subscribe_cobros.py' | sha256sum -c -
-          for file in rapidito_cobros.py subscribe_cobros.py; do
-            "${remote[@]}" "docker exec -i $target sh -ec 'umask 077; cat > /app/$file.next; python -m py_compile /app/$file.next; mv /app/$file.next /app/$file'" < "$file"
-          done
-          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
-          import pathlib,shutil,os,hashlib,hmac,httpx,re
-          import rapidito_cobros as b
-          from subscribe_cobros import run
-          d=pathlib.Path("/var/lib/rapidito-cobros")
-          secret=(d/"app-secret").read_bytes()
-          token=os.environ["META_ACCESS_TOKEN"]
-          assert os.environ["META_WABA_ID"]!=b.WABA
-          ver=os.getenv("META_GRAPH_VERSION","v23.0")
-          assert re.fullmatch("v[0-9]+[.][0-9]+",ver)
-          proof=hmac.new(secret,token.encode(),hashlib.sha256).hexdigest()
-          with httpx.Client(base_url="https://graph.facebook.com/"+ver+"/",headers={"Authorization":"Bearer "+token}) as client:
-              r=client.get(b.PHONE,params={"fields":"display_phone_number","appsecret_proof":proof})
-              print("CHECK proof",r.status_code)
-              assert r.status_code==200
-              print("CHECK",run(client,os.environ["META_WABA_ID"]))
-          b.install(None)
-          live=pathlib.Path("/app/bot_presentation.py")
-          backup=d/"bot_presentation.before"
-          assert "rapidito_cobros" not in live.read_text()
-          if not backup.exists(): shutil.copy2(live,backup)
-          assert live.read_bytes()==backup.read_bytes()
-          print("CHECK backup_verified")
+          "${remote[@]}" "bash -se -- $target" <<'REMOTE'
+          set -euo pipefail
+          target="$1"
+          docker exec -i "$target" python -B - <<'PY'
+          from pathlib import Path
+          import shutil,os
+          current=Path('/app/bot_presentation.py')
+          backup=Path('/var/lib/rapidito-cobros/bot_presentation.before')
+          assert backup.read_bytes()==current.read_bytes()
+          nextfile=current.with_suffix('.pending')
+          shutil.copy2(current,nextfile)
+          with nextfile.open("a") as f:
+              f.write("\nfrom rapidito_cobros import install as install_billing_router\napp = install_billing_router(app)\n")
+          compile(nextfile.read_bytes(),str(current),"exec")
+          os.replace(nextfile,current)
           PY
+          rollback() {
+            echo CHECK rolling_back
+            docker exec "$target" cp -p /var/lib/rapidito-cobros/bot_presentation.before /app/bot_presentation.py || {
+              docker cp "$target:/var/lib/rapidito-cobros/bot_presentation.before" /root/rapidito-restore.py
+              docker cp /root/rapidito-restore.py "$target:/app/bot_presentation.py"
+            }
+            docker restart -t 12 "$target" >/dev/null
+          }
+          trap rollback EXIT
+          docker restart -t 15 "$target" >/dev/null
+          for i in {1..20}; do
+            if docker exec "$target" python -c 'import urllib.request,json; assert json.load(urllib.request.urlopen("http://127.0.0.1:5000/webhook",timeout=3))["status"]=="ok"' 2>/dev/null; then break; fi
+            sleep 2
+          done
+          docker exec -i "$target" python -B - <<'PY'
+          import httpx,hmac,hashlib,pathlib
+          secret=pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes()
+          data=b'{"object":"whatsapp_business_account","entry":[]}'
+          for url in ["http://127.0.0.1:5000/webhook","https://webhook.wifirapidito.com/webhook"]:
+              assert httpx.get(url,timeout=10).json()["status"]=="ok"
+              for key, expected in [(b"test",403),(secret,200)]:
+                  sig="sha256="+hmac.new(key,data,hashlib.sha256).hexdigest()
+                  r=httpx.post(url,content=data,headers={"X-Hub-Signature-256":sig,"Content-Type":"application/json"},timeout=15)
+                  print("CHECK routing",r.status_code,r.headers.get("x-rapidito-routing"),flush=True)
+                  assert r.status_code==expected and r.headers.get("x-rapidito-routing")=="billing-v1"
+          PY
+          trap - EXIT
+          echo CHECK verified_handler
+          REMOTE
