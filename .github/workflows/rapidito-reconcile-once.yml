@@ -44,8 +44,8 @@ jobs:
           umask 077
           cd "$HOME/domains/wifirapidito.com/public_html"
           test -r banesco_api.php
-          grep -q RAPIDITO_STAFF_CRM banesco_api.php
-          php -r 'exit(function_exists("sodium_crypto_sign_verify_detached")?0:1);'
+          grep -q RAPIDITO_STAFF_CRM banesco_api.php || exit 43
+          php -r 'exit(function_exists("openssl_verify")?0:44);'
           test ! -e rapidito_revision_unica.php
           tmp=$(mktemp ../.wifi-rapidito-private/consulta.XXXXXXXX)
           trap 'rm -f "$tmp"' EXIT
@@ -58,8 +58,8 @@ jobs:
           if(empty($_SERVER['HTTPS']) || $_SERVER['HTTPS']==='off' || $_SERVER['REQUEST_METHOD']!=='POST' ||
            time()>EXPIRY || time()>filemtime(__FILE__)+900 || (int)($_SERVER['CONTENT_LENGTH']??0)>4096) exit;
           $raw=file_get_contents('php://input',false,null,0,4097);
-          if(strlen($raw)<=64 || !sodium_crypto_sign_verify_detached(substr($raw,0,64),substr($raw,64),base64_decode('Vj94xC/Z5OMxC8qCHtPXoNXH2YLK2HKenDswtiMW/R0='))) exit;
-          $raw=substr($raw,64);
+          if(strlen($raw)<=384 || openssl_verify(substr($raw,384),substr($raw,0,384),base64_decode('LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUFxaXFwYTRCVUZKY3ZMTjN4NWZtMQpGUmtBMTJBZGxHYmZsTmE1aUFLYjN2MXh5bWN3azZiN2t1dEhsbkppK2lMVEdFdW8rZG9IUlIrTlRldnpvdmV5CnN1OFcyclhqRGg4MCtRWElaT0I5dWI5UEJIV0kzUzVwdndyd0JhM05tYUZKSWxQZFZldUJmc0FVcFArK2hIaG0KOU9URG51Y0RHUVUwOFFuZWd6cCszZmNOSnpRR0NSTUZYdGt2dUFYanIzMWZOUjc3V0V6cVRiYU9GMHkrYS90Ygo5Q0J0RjZMZURFZVZ3RjlZUHVtaVpyVDE4cGVEWWVQanJVT3hPWXUzTnJlWEUvRnllL0RyOEpUNk1JbERaTG9SCmhZK3MxcytINk9VQVdNazBrMVRHWlVVcTNCSnRmb2JTajJvYjNvelJtZG9YSCtsUVZjalNPSmZlNTJZY1lZNGgKTldLUDFoeW5YK1BYZnFhc0NxVmFaNUpqRFhveGhpOGJNK3RQMGhva0NMemlWSnVtK2YvZmNPcXBLWWhCSWpjOApyeXZzZ0UvNVZMOGsvUU10dTJtSStBZnorUXFldjRnbit6TFErbURIeStFZGFFZkFmZ3ZMVXptT1dERTNFazdjCjM0dW1JVjc1WUdZTTlRbjF3cGRqRFZpdkE1aXY4M2xHdExwcGx5eGltUEJqQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg=='),OPENSSL_ALGO_SHA256)!==1) exit;
+          $raw=substr($raw,384);
           if(!@unlink(__FILE__)) exit;
           ignore_user_abort(true);
           define('RAPIDITO_STAFF_CRM', true);
