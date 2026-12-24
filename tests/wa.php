@@ -1,0 +1,31 @@
+<?php
+require __DIR__.'/../public/crm_payment_lib.php';
+require __DIR__.'/../public/rapidito_service.php';
+$day=(new DateTimeImmutable('today',new DateTimeZone('America/Caracas')))->format('Y-m-d');
+foreach(['ok','zero','wrong','changed','duplicate','partial','mismatch','short','other','ambiguous','invalid','date','credit'] as $case){
+    $post=0;$calls=0;$lock=false;
+    $phone='584120000000';
+    $data=['phone'=>'584140000000','holder'=>'Cliente Prueba','bank'=>'0102','sender'=>$phone,'date'=>$day,
+        'amount'=>$case==='short'?'123.00':($case==='invalid'?'2500,00':'2500.00'),'reference'=>'001234'];
+    $row=['telefono'=>$phone,'nombre'=>'Cliente Prueba','id_servicio'=>99,'usuario'=>'test'];
+    $fetch=function($path)use($row,$case,&$calls,&$post){
+        if(str_starts_with($path,'https:'))return ['fechaActualizacion'=>gmdate('c'),'promedio'=>100];
+        if(str_contains($path,'telefono='))return ['results'=>$case==='ambiguous'?[$row,['id_servicio'=>12]+$row]:[$row]];
+        if(str_ends_with($path,'saldo/'))return ['facturas'=>[['id'=>7,'total'=>$case==='zero'?0:25]]];
+        if($path==='clientes/99/')return ['estado'=>'Activo','id_servicio'=>99];
+        $calls++;
+        return ['id_factura'=>7,'cliente'=>$case==='other'?['nombre'=>'Otro']+$row:$row,
+          'total'=>25,'total_cobrado'=>$case==='partial'?12:25,'articulos'=>[['servicio'=>['id_servicio'=>99]]],
+          'estado'=>$post||($calls===2&&$case==='changed')?'Pagada':'Pendiente de pago','referencia'=>$post?'001234':''];
+    };
+    $credit=fn($f)=>['success'=>$case!=='credit','confirmedReference'=>$case==='wrong'?'001235':'123001234','date'=>$case==='date'?'2020-01-01':$day,'amount'=>$case==='mismatch'?10:2500];
+    $reserve=function()use(&$lock,$case){crmCheck($case!=='duplicate','duplicate');$lock=true;};
+    $register=function($id,$ref,$date,$method,$amount,$user)use(&$post,&$lock){
+        if(!$lock||$ref!=='001234'||$method!==16749||$id!=='7'||$amount!=='2500.00')throw new Exception('payload');
+        ++$post;return ['success'=>true];
+    };
+    try{$result=waRegister($data,$fetch,$credit,$reserve,$register,fn($a)=>true);}
+    catch(DomainException $e){$result='review';}
+    if($post!==(int)($case==='ok')||$result!==($case==='ok'?'registered':'review'))throw new Exception($case);
+}
+echo "CHECK 13 cases passed\n";
