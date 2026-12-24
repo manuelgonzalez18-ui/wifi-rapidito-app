@@ -35,3 +35,20 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parse(body,today),expected)
         for bad in [msg.replace('24 de','23 de'),msg.replace('24 de','32 de'),msg+'\nReferencia: 100000',msg.replace('1234.50','1234,50'),msg.replace('7000123',''),msg.replace('Banco Venezuela','Banco desconocido')]:
             self.assertFalse(parse(bad,today))
+
+    def test_support(self):
+        for line in ['No tengo internet desde ayer','Se me cae el Wi-Fi','se cayó el internet','el internet está malo','no hay señal','el internet está lentísimo','el modem tiene una luz roja','hay una falla en mi sector','necesito cambiar mi contraseña','Cambio de clave','quiero una nueva clave del wifi','no me funciona el router','servicio intermitente','ya pagué y sigo sin internet']:
+            self.assertTrue(needs_support(line),line)
+        for line in [BODY,'Hola','me falló la transferencia','no funciona el pago de internet','cambio de clave bancaria','problemas con el portal','la factura del internet','quiero cambiar de plan','paso comprobante']:
+            self.assertFalse(needs_support(line),line)
+    async def test_support_notice(self):
+        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.portal',new_callable=AsyncMock) as bank, patch('httpx.AsyncClient.post',new_callable=AsyncMock) as post:
+            post.return_value=httpx.Response(200,request=httpx.Request('POST','https://example.invalid'))
+            b=Billing(b'key','fake','v23.0',d+'/db')
+            msg={'from':'584140000000','type':'text','timestamp':str(int(time.time())),'text':{'body':'Necesito cambiar la clave'}}
+            await asyncio.gather(*(b.process(msg,None) for _ in range(3)))
+            post.assert_awaited_once()
+            payload=post.await_args.kwargs['json']
+            self.assertEqual(payload['to'],msg['from'])
+            self.assertIn('https://wa.me/584242268245',payload['text']['body'])
+            bank.assert_not_awaited()
