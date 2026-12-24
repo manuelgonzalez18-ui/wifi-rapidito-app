@@ -1,9 +1,10 @@
+import CrmPayment from './CrmPayment';
 import { useEffect, useMemo, useState } from 'react';
 import { CreditCard, Globe2, RefreshCw, Search, Smartphone } from 'lucide-react';
 import api from '../../api/client';
 import { EmptyState, LoadingBlock, PageHeading, StatusPill, Surface } from '../../components/ui/ClientUi';
 
-const VALIDATED_SOURCES = new Set(['portal', 'whatsapp_bot']);
+const VALIDATED_SOURCES = new Set(['portal', 'whatsapp_bot', 'crminbox']);
 const hasValue = (value) => value !== undefined && value !== null && String(value).trim() !== '';
 const textKey = (value) => String(value ?? '').trim().toLowerCase();
 
@@ -34,6 +35,7 @@ const humanStatus = (value, fallback = '—') => {
     const normalized = textKey(value);
     if (['validated', 'ok', 'success', '200'].includes(normalized)) return 'Validado';
     if (['registered', 'paid', 'pagado', 'pagada'].includes(normalized)) return 'Registrado';
+    if (normalized === 'submitted') return 'Enviado a WispHub · verificar';
     if (normalized === 'unknown') return 'Sin confirmar';
     return String(value);
 };
@@ -49,6 +51,7 @@ const DetailCell = ({ label, value, mono = false }) => {
 };
 
 const ValidatedPayments = () => {
+    const [crmEnabled, setCrmEnabled] = useState(false);
     const [payments, setPayments] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
@@ -67,9 +70,11 @@ const ValidatedPayments = () => {
                     headers: { 'Cache-Control': 'no-cache' },
                 });
                 const rows = Array.isArray(response?.data?.payments) ? response.data.payments : [];
+                if (active) setCrmEnabled(response.data?.crm_enabled === true);
                 if (active) setPayments(rows.filter((row) => VALIDATED_SOURCES.has(row?.source)));
             } catch (requestError) {
                 if (active) {
+                    setCrmEnabled(false);
                     setPayments([]);
                     setError(requestError?.response?.data?.error || 'No pudimos cargar el historial de pagos validados.');
                 }
@@ -119,13 +124,15 @@ const ValidatedPayments = () => {
             <PageHeading
                 eyebrow="Finanzas"
                 title="Pagos validados"
-                description="Últimos 30 días. Solo Portal de Autogestión y Asistente Virtual Rapidito. Cada registro muestra la identidad real del cliente vinculada al pago y todos los datos disponibles de la validación."
+                description="Últimos 30 días. Portal de Autogestión, CRM Inbox y Asistente Virtual Rapidito. Cada registro muestra la identidad real del cliente vinculada al pago y todos los datos disponibles de la validación."
                 action={(
                     <button type="button" onClick={() => setReloadKey((value) => value + 1)} className="secondary-action">
                         <RefreshCw size={16} /> Actualizar
                     </button>
                 )}
             />
+
+            {crmEnabled && <CrmPayment onSubmitted={() => setReloadKey(value => value + 1)} />}
 
             <div className="grid gap-3 sm:grid-cols-3">
                 <Surface className="p-4">
@@ -174,13 +181,13 @@ const ValidatedPayments = () => {
                     </div>
 
                     {filtered.length === 0 ? (
-                        <div className="p-8 text-center text-sm text-slate-500">No se encontraron pagos validados por el Portal de Autogestión o el Asistente Virtual Rapidito en los últimos 30 días.</div>
+                        <div className="p-8 text-center text-sm text-slate-500">No se encontraron pagos validados por el Portal de Autogestión, CRM Inbox o el Asistente Virtual Rapidito en los últimos 30 días.</div>
                     ) : (
                         <div className="divide-y divide-white/6">
                             {filtered.map((payment) => {
                                 const fromBot = payment.source === 'whatsapp_bot';
                                 const SourceIcon = fromBot ? Smartphone : Globe2;
-                                const sourceName = fromBot ? 'Asistente Virtual Rapidito' : 'Portal de Autogestión';
+                                const sourceName = payment.source === 'crminbox' ? 'CRM Inbox' : fromBot ? 'Asistente Virtual Rapidito' : 'Portal de Autogestión';
                                 const reference = payment.reference || payment.banesco_reference || payment.payment_id || '—';
                                 const clientName = payment.client_name || payment.username || 'Cliente no vinculado';
                                 const bank = [payment.bank_id, payment.bank_name].filter(hasValue).join(' · ');

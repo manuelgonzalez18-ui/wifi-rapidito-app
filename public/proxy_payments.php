@@ -5,7 +5,7 @@
  */
 
 header('Content-Type: application/json');
-header('Access-Control-Allow-Origin: *');
+if (!defined('RAPIDITO_STAFF_CRM')) header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type');
 
@@ -172,6 +172,9 @@ function registrarPagoAutorizado($facturaId, $referencia, $fechaPago, $formaPago
 
     $data = json_decode((string)$response, true);
 
+    if (defined('RAPIDITO_STAFF_CRM') && (!is_array($data) || !$data || !empty($data['error']) || !empty($data['errors']) || ($data['success'] ?? true) === false)) {
+        throw new RuntimeException('Respuesta no confirmada.');
+    }
     if ($httpCode !== 200) {
         if ($httpCode === 403) {
             throw new Exception('WispHub rechazó el registro del pago por permisos de la API key activa.');
@@ -247,6 +250,8 @@ function reportarPago($datos, $archivo = null) {
 }
 
 // ── ENDPOINT ───────────────────────────────────────────────
+if (defined('RAPIDITO_STAFF_CRM')) return;
+
 try {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
         throw new Exception('Método no permitido');
@@ -330,6 +335,7 @@ try {
             throw new Exception("Banesco: " . $banescoResponse['message']);
         }
 
+        if (getenv('RAPIDITO_CRM_ENABLED') === '1') reserveVerifiedTransfer($datos['factura_id'], ($banescoResponse['refNum'] ?? '') ?: $datos['referencia'], $fechaBanesco, 'portal');
         // Banesco OK -> Usamos registrar-pago con accion=1
         $resultado = registrarPagoAutorizado(
              $datos['factura_id'],

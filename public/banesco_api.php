@@ -201,6 +201,11 @@ class BanescoAPI {
         $transactions = $data['dataResponse']['transactionDetail'] ?? [];
         if (!is_array($transactions)) return null;
 
+        if (defined('RAPIDITO_STAFF_CRM')) {
+            $rows = array_is_list($transactions) ? $transactions : [$transactions];
+            $credits = array_filter($rows, static fn($row) => is_array($row) && strtoupper((string)($row['trnType'] ?? '')) === 'CR');
+            return count($credits) === 1 ? reset($credits) : null;
+        }
         if (!array_is_list($transactions)) {
             $transactions = [$transactions];
         }
@@ -329,6 +334,7 @@ class BanescoAPI {
                 'amount' => $bankAmount,
                 'date' => (string)($credit['trnDate'] ?? ''),
                 'concept' => trim((string)($credit['concept'] ?? '')),
+                'confirmedReference' => (string)($credit['referenceNumber'] ?? ''),
                 'refNum' => (string)($credit['referenceNumber'] ?? $referenceNumber),
                 'data' => $data['dataResponse'] ?? null,
             ];

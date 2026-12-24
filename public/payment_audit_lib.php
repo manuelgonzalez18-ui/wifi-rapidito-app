@@ -14,7 +14,8 @@ function normalizePaymentAuditRecord($record) {
     return [
         'id' => $record['id'] ?? bin2hex(random_bytes(8)),
         'created_at' => $record['created_at'] ?? $now,
-        'source' => in_array(($record['source'] ?? ''), ['portal', 'whatsapp_bot'], true) ? $record['source'] : 'unknown',
+        'source' => in_array(($record['source'] ?? ''), ['portal', 'whatsapp_bot', 'crminbox'], true) ? $record['source'] : 'unknown',
+        'crm_chat' => trim((string)($record['crm_chat'] ?? '')),
         'client_name' => trim((string)($record['client_name'] ?? '')),
         'username' => trim((string)($record['username'] ?? '')),
         'client_id' => trim((string)($record['client_id'] ?? '')),
@@ -76,4 +77,48 @@ function appendPaymentAudit($record) {
     fclose($fp);
     @chmod($path, 0600);
     return $ok;
+}
+
+// Shared by the portal, the assistant using this proxy and finance staff.
+// A lost HTTP response must never trigger another credit automatically.
+function reserveVerifiedTransfer($invoice, $reference, $date, $channel) {
+    $invoice = ltrim((string)$invoice, '0');
+    $suffix = substr(trim((string)$reference), -6);
+    $day = substr($date, 0, 10);
+    if (!$invoice || !$suffix || !$day) throw new RuntimeException('Faltan datos de conciliación.');
+    $file = paymentAuditPrivateDir() . '/transfer-claims.jsonl';
+    $lock = @fopen($file, 'a+');
+    if (!$lock || !flock($lock, LOCK_EX)) throw new RuntimeException('No se pudo bloquear el registro.');
+    try {
+        $matches = static function ($row) use ($invoice, $suffix, $day) {
+            if (!is_array($row)) throw new RuntimeException('Historial ilegible. Revisar antes de registrar.');
+            return ltrim((string)($row['invoice_id'] ?? ''), '0') === $invoice ||
+                (substr($row['payment_date'] ?? '', 0, 10) === $day &&
+                 substr(trim((string)(($row['banesco_reference'] ?? '') ?: ($row['reference'] ?? ''))), -6) === $suffix);
+        };
+        $audit = paymentAuditStorePath();
+        $history = null;
+        if (file_exists($audit)) {
+            $history = @fopen($audit, 'r');
+            if (!$history || !flock($history, LOCK_SH)) throw new RuntimeException('Historial no disponible.');
+        }
+        foreach ([$lock, $history] as $stream) {
+            if (!$stream) continue;
+            rewind($stream);
+            while (($line = fgets($stream)) !== false) {
+                if (trim($line) !== '' && $matches(json_decode($line, true))) {
+                    throw new DomainException('Factura o referencia ya procesada o en revisión. Comprueba WispHub.');
+                }
+            }
+            if (!feof($stream)) throw new RuntimeException('Historial incompleto.');
+        }
+        $record = json_encode(['invoice_id'=>$invoice, 'reference'=>$suffix, 'payment_date'=>$day,
+            'source'=>$channel, 'created_at'=>gmdate('c')], JSON_THROW_ON_ERROR) . "\n";
+        if (fwrite($lock, $record) !== strlen($record) || !fflush($lock)) {
+            throw new RuntimeException('No se pudo reservar el registro.');
+        }
+    } finally {
+        if (is_resource($history ?? null)) fclose($history);
+        fclose($lock);
+    }
 }
