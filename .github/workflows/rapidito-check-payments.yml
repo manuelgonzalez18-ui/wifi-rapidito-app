@@ -84,8 +84,14 @@ jobs:
                   except Exception:
                       pass
               except Exception as error:
-                  print("CHECK meta_failure",type(error).__name__)
+                  print("CHECK meta_failure",type(error).__name__,type(getattr(error,"reason",None)).__name__,getattr(getattr(error,"reason",None),"errno",None))
           else:
               check("meta_config",False)
           PY
+          docker logs --since 24h --tail 3000 bot_backend 2>&1 | awk '
+          /graph.facebook.com.*messages.*20[01]|message_sent=true|meta_status=200/ {sent++}
+          /POST \/webhook.*200/ {inbound++}
+          /graph.facebook.com.*messages.*[45][0-9][0-9] / {failed++}
+          /proxy_payments.php.*200/ {portal++}
+          END {print "CHECK recent_http_matches meta_success inbound meta_errors portal",sent+0,inbound+0,failed+0,portal+0}'
           REMOTE
