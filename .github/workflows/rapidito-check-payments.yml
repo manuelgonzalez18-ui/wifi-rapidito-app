@@ -37,45 +37,25 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Install and verify natural reply parser
+      - name: Verify portal deployment host
+        env:
+          HOST: ${{ secrets.HOSTINGER_HOST }}
+          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
+          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
         run: |
           set -euo pipefail
-          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
-          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
-          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          curl -fsSL "https://raw.githubusercontent.com/manuelgonzalez18-ui/wifi-rapidito-app/313f8eca885b334f46b9d690f4b332bc0dddb773/vps/rapidito_reply.py" -o reply.py
-          echo '2ad13c6ee734629860b3bbdae8ba1b61a7615bfee66fb3bfb0187655991ae560  reply.py' | sha256sum -c -
-          "${remote[@]}" "docker exec -i $target sh -c 'cat > /app/rapidito_reply.stage'" < reply.py
-          "${remote[@]}" "bash -se -- $target" <<'REMOTE'
-          target="$1"
-          set -eo pipefail
-          docker exec -i "$target" python -B - <<'PY'
-          import hashlib,pathlib,datetime,shutil,os
-          p=pathlib.Path('/app/rapidito_reply.py')
-          q=p.with_suffix('.stage')
-          assert hashlib.sha256(p.read_bytes()).hexdigest()=='243677570483eb5923cd1725d98e9817da859db8a1e0aa0464a46b5760829385'
-          assert hashlib.sha256(q.read_bytes()).hexdigest()=='2ad13c6ee734629860b3bbdae8ba1b61a7615bfee66fb3bfb0187655991ae560'
-          mod={}
-          exec(compile(q.read_bytes(),str(q),'exec'),mod)
-          assert mod['parse']('Cliente Prueba\n24 de diciembre\nBanco Venezuela\n04120000000\n1234.50\nReferencia\n7000123',datetime.date(2026,12,24))['reference']=='000123'
-          shutil.copy2(p,p.with_suffix('.before-natural'))
-          os.replace(q,p)
-          print('CHECK parser_installed')
-          PY
-          docker restart "$target" >/dev/null
-          for i in {1..15}; do
-           if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
-          import rapidito_reply,httpx,hmac,pathlib
-          data=b'{"object":"whatsapp_business_account","entry":[]}'
-          sig='sha256='+hmac.digest(pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes().strip(),data,'sha256').hex()
-          r=httpx.post('https://webhook.wifirapidito.com/webhook',content=data,headers={'Content-Type':'application/json','X-Hub-Signature-256':sig},timeout=6)
-          assert r.status_code==200 and r.headers.get('x-rapidito-routing')=='billing-v1'
-          print("CHECK healthy")
-          PY
-           then exit 0; fi
-           sleep 3
-          done
-          docker exec "$target" mv /app/rapidito_reply.before-natural /app/rapidito_reply.py
-          docker restart "$target" >/dev/null
-          exit 1
-          REMOTE
+          umask 077
+          test -n "$KEY"
+          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
+          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
+          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
+          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
+          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
+          "${portal[@]}" bash -se <<'ENDPHP'
+          cd ~/domains/wifirapidito.com/public_html
+          umask 077
+          cd ../.wifi-rapidito-private
+          test ! -e wa-once-516043.pem
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out wa-once-516043.pem 2>/dev/null
+          openssl pkey -in wa-once-516043.pem -pubout -outform DER | base64 | sed 's/^/CHECK PUBLIC /'
+          ENDPHP
