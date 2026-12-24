@@ -37,23 +37,21 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Verify portal deployment host
-        env:
-          HOST: ${{ secrets.HOSTINGER_HOST }}
-          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
-          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+      - name: Check new reply and processing state only
         run: |
           set -euo pipefail
-          umask 077
-          test -n "$KEY"
-          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
-          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
-          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
-          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
-          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
-          "${portal[@]}" bash -se <<'ENDPHP'
-          cd ~/domains/wifirapidito.com/public_html
-          cd ../.wifi-rapidito-private
-          if test -f wa-once-516043.pem; then unlink wa-once-516043.pem; fi
-          test ! -e wa-once-516043.pem && echo CHECK temporary_key_removed
-          ENDPHP
+          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
+          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
+          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
+          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
+          import sqlite3,datetime
+          t=int(datetime.datetime.fromisoformat("2026-12-24T13:23:00+00:00").timestamp())
+          db=sqlite3.connect("file:/var/lib/rapidito-cobros/claims.db?mode=ro",uri=True)
+          n=db.execute("select count(*) from claims where id like 'from:%' and ts>=? and ts<?",(t,t+60)).fetchone()[0]
+          print("CHECK unique",n==1)
+          if n==1 and db.execute("select 1 from sqlite_master where name='replies'").fetchone():
+              rows=db.execute("select state from replies where started>=? and started<?",(t,t+60)).fetchall()
+              for s in ('partial','checking','review','registered','reserved','submitted'):
+                  print("CHECK",s,rows==[(s,)])
+          PY
+          "${remote[@]}" "docker logs --since 2026-12-24T14:28:00Z $target 2>&1" | awk '/COBROS validation/{v=1} /rapidito_whatsapp.php/{p=1} /POST .webhook.*200 OK/{w=1} /COBROS manual review/{err=1} END{print "CHECK webhook,portal,validation,error",w+0,p+0,v+0,err+0}'
