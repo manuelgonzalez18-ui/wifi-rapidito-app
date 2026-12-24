@@ -59,8 +59,10 @@ jobs:
               r=httpx.get('https://graph.facebook.com/'+os.getenv('META_GRAPH_VERSION','v23.0')+'/'+path,headers={'Authorization':'Bearer '+os.environ['META_ACCESS_TOKEN']})
               print('CHECK meta',r.status_code,bool(r.json().get('data') or r.json().get('id')))
           c=sqlite3.connect('file:'+str(d/'claims.db')+'?mode=ro',uri=True)
-          for t in ['claims','replies','support_notice','promise_sent']:
-              if c.execute('select 1 from sqlite_master where name=?',(t,)).fetchone():
-                  col='started' if t=='replies' else 'ts'
-                  print('CHECK activity',t,bool(c.execute("select 1 from "+t+" where "+col+">=unixepoch('2026-12-24 04:00:00') limit 1").fetchone()))
+          print('CHECK crm_connection_configured',any(k.startswith(('CRMINBOX_','CRM_INBOX_')) for k in os.environ))
+          start=int(datetime.datetime(2026,12,24,4,tzinfo=datetime.timezone.utc).timestamp())
+          print('CHECK receipt_events',c.execute("select count(*) from claims where id like 'msg:%' and ts>=?",(start,)).fetchone()[0])
+          for status in ['partial','checking','review','submitted','reserved','registered']:
+              print('CHECK',status,c.execute("select count(*) from replies where state=? and started>=?",(status,start)).fetchone()[0])
+          print('CHECK intake_release',hashlib.sha256(pathlib.Path('/app/rapidito_cobros.py').read_bytes()).hexdigest())
           PY
