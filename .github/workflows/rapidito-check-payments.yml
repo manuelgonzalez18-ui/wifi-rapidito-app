@@ -78,13 +78,19 @@ jobs:
           foreach($c['results'] as $i){
            $f=getR('facturas/'.($i['id_factura']??$i['id']).'/');
            info('invoice',$f,$keys);info('nested',$f['cliente']??[],$keys);info('item',$f['articulos'][0]??[],$keys);
-           $sid=$f['id_servicio']??$f['cliente']['id_servicio']??$f['articulos'][0]['id_servicio']??null;
-           echo "CHECK pending ".(int)in_array(strtolower((string)$f['estado']),['1','pendiente','pendiente de pago'])."\n";
-           if(!$sid)break;
-           $r=getR('clientes/'.$sid.'/');
+           $v=$f['articulos'][0]['servicio'];
+           info('svc',$v,$keys);
+           echo 'CHECK svc kind '.gettype($v).' '.(int)is_numeric($v).' '.(int)($v===$f['cliente']['usuario'])."\n";
+           $cc=getR('clientes/?search='.rawurlencode($f['cliente']['nombre']).'&limit=30');
+           foreach($cc['results'] as $r){
+           if($r['nombre']!==$f['cliente']['nombre'])continue;
+           $sid=$r['id_servicio'];
            $saldo=getR('clientes/'.$sid.'/saldo/');
            info('saldo',$saldo['facturas'][0]??[],$keys);
-           echo "CHECK match ".(int)(($f['cliente']['nombre']??'')===$r['nombre']).' '.(int)(($f['cliente']['usuario']??'')===$r['usuario'])."\n"; break;
+           echo "CHECK match ".(int)($v==$sid).' '.(int)($f['cliente']['usuario']===$r['usuario']).' '.(int)isset($saldo['facturas'][0]).' '.(int)($r['telefono']===$f['cliente']['telefono']).' '.(int)($f['saldo']==$f['total']).' '.(int)empty($f['referencia']).' '.(int)empty($f['fecha_pago'])."\n";
+           break;
+           }
+           break;
           }
           PHP
           ENDPHP
