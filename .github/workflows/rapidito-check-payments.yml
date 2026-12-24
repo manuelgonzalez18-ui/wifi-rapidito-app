@@ -37,7 +37,7 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Reopen only the matched review session for a signed reply
+      - name: Check reply processing status only
         run: |
           set -euo pipefail
           remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
@@ -46,15 +46,76 @@ jobs:
           "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
           import sqlite3,datetime
           t=int(datetime.datetime.fromisoformat("2026-12-24T13:23:00+00:00").timestamp())
-          db=sqlite3.connect("file:/var/lib/rapidito-cobros/claims.db?mode=rw",uri=True)
-          db.execute("BEGIN IMMEDIATE")
+          db=sqlite3.connect("file:/var/lib/rapidito-cobros/claims.db?mode=ro",uri=True)
           n=db.execute("select count(*) from claims where id like 'from:%' and ts>=? and ts<?",(t,t+60)).fetchone()[0]
           print("CHECK unique",n==1)
           if n==1 and db.execute("select 1 from sqlite_master where name='replies'").fetchone():
               rows=db.execute("select state from replies where started>=? and started<?",(t,t+60)).fetchall()
-              assert rows==[('review',)]
-              updated=db.execute("update replies set state='partial',data='{}' where started>=? and started<? and state='review' and data='' and exists(select 1 from claims where id='from:'||replies.k and ts=replies.started)",(t,t+60))
-              assert updated.rowcount==1
-              db.commit()
-              print("CHECK retry_ready")
+              for s in ('partial','checking','review','registered','reserved','submitted'):
+                  print("CHECK",s,rows==[(s,)])
           PY
+      - name: Verify portal deployment host
+        env:
+          HOST: ${{ secrets.HOSTINGER_HOST }}
+          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
+          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$KEY"
+          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
+          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
+          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
+          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
+          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
+          "${portal[@]}" bash -se <<'ENDPHP'
+          cd ~/domains/wifirapidito.com/public_html
+          php -d display_errors=0 <<'PHP' 2>/dev/null
+          <?php
+          $_SERVER['REQUEST_METHOD']='POST';
+          $_SERVER['HTTP_HOST']='www.wifirapidito.com';
+          $_SERVER['HTTPS']='on';
+          define('RAPIDITO_STAFF_CRM',true);
+          require_once 'proxy_payments.php';
+          require_once 'crm_payment_lib.php';
+          require_once 'banesco_api.php';
+          require_once '../.wifi-rapidito-private/wa-service.php';
+          function getR($path) {
+           $ch=curl_init(str_starts_with($path,'https:')?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
+           curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,CURLOPT_HTTPHEADER=>str_starts_with($path,'https:')?[]:['Authorization: Api-Key '.WISPHUB_TOKEN,'Accept: application/json']]);
+           $r=json_decode(curl_exec($ch),true);
+           if(curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($r)) throw new RuntimeException('query failed');
+           return $r;
+          }
+          
+          umask(0077);
+          $dir=paymentAuditPrivateDir();
+          crmCheck(BANESCO_ENV==='PROD' && rapiditoCrmEnabled(),'config');
+          $from=strtotime('2026-12-24T14:34:50Z');
+          if(is_file("$dir/wa-stages.log")){
+           $stages=[];
+           foreach(file("$dir/wa-stages.log",FILE_IGNORE_NEW_LINES) as $l){
+            [$t,$code]=explode(' ',$l,2);
+            if($t>=$from)$stages[]=$code;
+           }
+           foreach(['directory','not_found','ambiguous','balance','invoice mismatch','rate or amount','bank','bank details','ambiguous credit','invoice_ok','bank_ok','submitted','registered','review','changed','audit'] as $code)if(in_array($code,$stages,true))echo "CHECK $code\n";
+          }
+          $records=[];
+          if(is_file(paymentAuditStorePath())){
+           $fp=fopen(paymentAuditStorePath(),'r');
+           while(($line=fgets($fp))!==false){
+            $r=json_decode($line,true);
+            if(($r['source']??'')==='whatsapp_bot' && strtotime($r['created_at'])>=$from)$records[]=$r;
+           }
+          }
+          echo 'CHECK unique_record '.(int)(count($records)===1)."\n";
+          if(count($records)===1){
+           $r=$records[0];
+           $sid=$r['service_id'];$invoice=$r['invoice_id'];
+           if(!ctype_digit($sid)||!ctype_digit($invoice))exit(1);
+           $f=getR("facturas/$invoice/");
+           $c=getR("clientes/$sid/");
+           echo 'CHECK paid '.(int)(strtolower($f['estado'])==='pagada').' ref '.(int)str_ends_with((string)$f['referencia'],$r['reference']).' active '.(int)(strtolower($c['estado'])==='activo').' service '.(int)($f['articulos'][0]['servicio']['id_servicio']==$sid)."\n";
+          }
+          PHP
+          ENDPHP
