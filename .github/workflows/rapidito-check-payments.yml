@@ -37,54 +37,45 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Check reply processing status only
+      - name: Install and verify natural reply parser
         run: |
           set -euo pipefail
           remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
           target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
-          import sqlite3,datetime
-          t=int(datetime.datetime.fromisoformat("2026-12-24T13:23:00+00:00").timestamp())
-          db=sqlite3.connect("file:/var/lib/rapidito-cobros/claims.db?mode=ro",uri=True)
-          n=db.execute("select count(*) from claims where id like 'from:%' and ts>=? and ts<?",(t,t+60)).fetchone()[0]
-          print("CHECK unique",n==1)
-          if n==1 and db.execute("select 1 from sqlite_master where name='replies'").fetchone():
-              rows=db.execute("select state from replies where started>=? and started<?",(t,t+60)).fetchall()
-              for s in ('partial','checking','review','registered','reserved','submitted'):
-                  print("CHECK",s,rows==[(s,)])
+          curl -fsSL "https://raw.githubusercontent.com/manuelgonzalez18-ui/wifi-rapidito-app/313f8eca885b334f46b9d690f4b332bc0dddb773/vps/rapidito_reply.py" -o reply.py
+          echo '2ad13c6ee734629860b3bbdae8ba1b61a7615bfee66fb3bfb0187655991ae560  reply.py' | sha256sum -c -
+          "${remote[@]}" "docker exec -i $target sh -c 'cat > /app/rapidito_reply.stage'" < reply.py
+          "${remote[@]}" "bash -se -- $target" <<'REMOTE'
+          target="$1"
+          set -eo pipefail
+          docker exec -i "$target" python -B - <<'PY'
+          import hashlib,pathlib,datetime,shutil,os
+          p=pathlib.Path('/app/rapidito_reply.py')
+          q=p.with_suffix('.stage')
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='243677570483eb5923cd1725d98e9817da859db8a1e0aa0464a46b5760829385'
+          assert hashlib.sha256(q.read_bytes()).hexdigest()=='2ad13c6ee734629860b3bbdae8ba1b61a7615bfee66fb3bfb0187655991ae560'
+          mod={}
+          exec(compile(q.read_bytes(),str(q),'exec'),mod)
+          assert mod['parse']('Cliente Prueba\n24 de diciembre\nBanco Venezuela\n04120000000\n1234.50\nReferencia\n7000123',datetime.date(2026,12,24))['reference']=='000123'
+          shutil.copy2(p,p.with_suffix('.before-natural'))
+          os.replace(q,p)
+          print('CHECK parser_installed')
           PY
-          "${remote[@]}" "docker logs --since 2026-12-24T14:20:00Z --until 2026-12-24T14:23:00Z $target 2>&1" | awk '/COBROS validation/{v=1} /rapidito_whatsapp.php/{p=1} /POST .webhook.*200 OK/{w=1} END{print "CHECK webhook,portal,validation",w+0,p+0,v+0}'
-      - name: Verify portal deployment host
-        env:
-          HOST: ${{ secrets.HOSTINGER_HOST }}
-          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
-          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
-        run: |
-          set -euo pipefail
-          umask 077
-          test -n "$KEY"
-          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
-          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
-          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
-          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
-          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
-          "${portal[@]}" bash -se <<'ENDPHP'
-          cd ~/domains/wifirapidito.com/public_html
-          php -d display_errors=0 <<'PHP' 2>/dev/null
-          <?php
-          $dir='../.wifi-rapidito-private/';
-          foreach(['payment-audit.jsonl','transfer-claims.jsonl'] as $file){
-              $found=false;
-              if(file_exists($dir.$file)){
-                  $fp=fopen($dir.$file,'r');
-                  if(!$fp)exit(1);
-                  while(($line=fgets($fp))!==false){
-                      $row=json_decode($line,true);
-                      if(($row['source']??'')==='whatsapp_bot' && strtotime($row['created_at'])>=strtotime('2026-12-24T14:20:00Z') && strtotime($row['created_at'])<strtotime('2026-12-24T14:24:00Z')) $found=true;
-                  }
-              }
-              echo "CHECK $file ".(int)$found."\n";
-          }
-          PHP
-          ENDPHP
+          docker restart "$target" >/dev/null
+          for i in {1..15}; do
+           if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
+          import rapidito_reply,httpx,hmac,pathlib
+          data=b'{"object":"whatsapp_business_account","entry":[]}'
+          sig='sha256='+hmac.digest(pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes().strip(),data,'sha256').hex()
+          r=httpx.post('https://webhook.wifirapidito.com/webhook',content=data,headers={'Content-Type':'application/json','X-Hub-Signature-256':sig},timeout=6)
+          assert r.status_code==200 and r.headers.get('x-rapidito-routing')=='billing-v1'
+          print("CHECK healthy")
+          PY
+           then exit 0; fi
+           sleep 3
+          done
+          docker exec "$target" mv /app/rapidito_reply.before-natural /app/rapidito_reply.py
+          docker restart "$target" >/dev/null
+          exit 1
+          REMOTE
