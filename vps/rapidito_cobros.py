@@ -20,14 +20,14 @@ WABA = "2136859483823540"
 MAX_FILE = 5 * 1024 * 1024
 REQUEST = """¡Hola! 👋 Muchas gracias por enviar tu comprobante de pago.
 
-Para poder validar tu transferencia y registrar tu mensualidad en *Wifi Rapidito* lo más pronto posible, por favor envíanos los siguientes datos si aún no los has compartido:
+Para poder validar tu transferencia y registrar tu mensualidad en *Wifi Rapidito* lo más pronto posible, por favor envíanos los siguientes datos en un solo mensaje, una línea por dato, en este orden:
 
 - *Nombre del titular* del servicio:
-- *Fecha* en la que realizaste el pago:
-- *Banco* desde donde realizaste el pago:
+- *Fecha* del pago (DD/MM/AAAA):
+- *Banco* de origen (código de 4 dígitos):
 - *Número de teléfono* afiliado al Pago Móvil (desde donde se envió):
-- *Monto exacto* en bolívares:
-- *Número de referencia* de la operación:
+- *Monto exacto* en bolívares con punto y dos decimales, sin separador de miles (ejemplo 12345.67):
+- *Referencia* (últimos 6 dígitos):
 
 Apenas nos confirmes estos datos, procedemos a validar y acreditar tu pago. ¡Gracias por tu preferencia! ⚡"""
 
@@ -93,6 +93,12 @@ class Billing:
 
     async def process(self, msg, client):
         kind = msg.get("type")
+        if kind == "text":
+            if __package__:
+                from .rapidito_reply import handle
+            else:
+                from rapidito_reply import handle
+            return await handle(self, msg)
         if kind not in ("image","document"):
             return
         item = msg.get(kind) or {}
@@ -179,7 +185,7 @@ def route(app,billing,primary,primary_waba):
                     for change in entry["changes"]:
                         v = change.get("value",{})
                         if change.get("field")=="messages" and v.get("metadata",{}).get("phone_number_id")==PHONE:
-                            incoming.extend(m for m in v.get("messages",[]) if m.get("type") in ("document","image"))
+                            incoming.extend(m for m in v.get("messages",[]) if m.get("type") in ("document","image","text"))
         except (ValueError,KeyError,TypeError,AttributeError):
             return await reply(400)
         if len(incoming)+len(billing.tasks)>50:
