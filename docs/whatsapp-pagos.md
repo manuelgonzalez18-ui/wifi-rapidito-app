@@ -1,12 +1,12 @@
 # Cobros por WhatsApp
 
-El número de cobros usa rapidito_cobros.py y rapidito_reply.py. La otra línea sigue su flujo normal. El bot solicita seis datos tras reconocer una imagen o PDF. La respuesta puede ser un mensaje de seis líneas en orden o campos rotulados con dos puntos. Ejemplo ficticio
+El número de cobros usa rapidito_cobros.py y rapidito_reply.py. La otra línea sigue su flujo normal. El bot solicita seis datos tras reconocer una imagen o PDF. La respuesta puede ser un mensaje de seis líneas en orden o campos rotulados con dos puntos. También se admite el nombre del banco, la palabra «hoy» o el día y el mes escritos en español. Si no se incluye el año, la fecha debe corresponder al día del mensaje en Venezuela. Se puede poner «Referencia» en una línea y el número en la siguiente. El importe sigue requiriendo punto y dos decimales. Ejemplo ficticio
 
     Cliente Prueba
     24/12/2026
     0102
     04120000000
-    23724.16
+    1234.50
     001234
 
 Las referencias conservan los seis últimos dígitos. El importe requiere punto y dos decimales. Solo se procesa una respuesta completa por remitente durante las 24 horas posteriores a la reserva del comprobante. Las respuestas incompletas con rótulos se acumulan en SQLite. El chat en CRM Inbox queda disponible para revisión.
