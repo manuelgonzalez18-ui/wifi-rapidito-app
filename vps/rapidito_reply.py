@@ -137,14 +137,63 @@ async def portal(payload,secret):
         r.raise_for_status()
         return r.json()['state']
 
+SUPPORT = """¡Hola! 👋 Gracias por escribir a *Wifi Rapidito*.
+
+Para reportar una falla de internet o solicitar un cambio de clave de tu Wi-Fi, contacta a *Soporte Técnico* por WhatsApp al *0424-2268245*.
+
+👉 Abre el chat aquí https://wa.me/584242268245
+
+Indica el nombre del titular y tu sector. Cuéntanos brevemente qué necesitas.
+
+🔒 Por seguridad, no compartas tu contraseña ni códigos de verificación."""
+
+def needs_support(body):
+    if not isinstance(body,str) or len(body)>4096:
+        return False
+    s=' '.join(re.sub(r'[^a-z0-9]+',' ',fold(body)).split())
+    s=re.sub(r'\bwi fi\b','wifi',s)
+    if re.search(r'\b(?:clave dinamica|clave bancaria|pago movil|banco|banesco|transferencia|token|otp)\b',s):
+        return False
+    if re.search(r'\b(?:cambi\w*|modific\w*|restablec\w*|recuper\w*|olvid\w*|nueva|reinici\w*)\b.{0,42}\b(?:clave|contrasena|password)\b|\b(?:clave|contrasena|password)\b.{0,28}\b(?:nueva|cambi\w*|wifi|router)\b',s):
+        return True
+    if re.search(r'\b(?:sin (?:internet|conexion|senal|servicio|wifi)|no (?:tengo|tenemos|hay|me llega|nos llega|agarra) (?:el |la )?(?:internet|conexion|senal|servicio|wifi)|luz roja|fibra (?:rota|partida|cortada)|soporte tecnico|no (?:puedo|podemos) navegar)\b',s):
+        return True
+    if re.search(r'\b(?:pago|pagos|pagar|factura|referencia|comprobante|portal|mensualidad|aplicacion)\b',s):
+        return False
+    issue=r'\b(?:fallas?|fallando|malo|mala|averia|problemas?|inconvenientes?|intermiten\w*|inestable|lent[oa]|lentisim[oa]|caid[oa]|se (?:me |nos )?(?:va|fue|cae|cayo|corta|desconecta)|no (?:me )?(?:sirve|funciona|conecta|carga|prende|navega|agarra)|baja velocidad|mala senal|perdida de paquetes)\b'
+    network=r'\b(?:internet|inter|wifi|red|router|modem|onu|ont|conexion|servicio|senal|fibra|conectividad)\b'
+    return bool(re.search(issue,s) and (re.search(network,s) or re.search(r'\b(?:falla|fallas|averia|mala senal|baja velocidad|perdida de paquetes)\b',s)))
+
+def reserve_support(db,key,now):
+    with sqlite3.connect(db,timeout=5) as c:
+        c.execute('BEGIN IMMEDIATE')
+        c.execute('CREATE TABLE IF NOT EXISTS support_notice(k TEXT PRIMARY KEY, ts INTEGER)')
+        c.execute('DELETE FROM support_notice WHERE ts<=?',(now-3600,))
+        return c.execute('INSERT OR IGNORE INTO support_notice VALUES(?,?)',(key,now)).rowcount==1
+
+async def refer_support(b,sender,key,now):
+    if not await asyncio.to_thread(reserve_support,b.db,key,now):
+        return
+    async with httpx.AsyncClient(headers={'Authorization':'Bearer '+b.token},timeout=15,follow_redirects=False) as client:
+        response=await client.post(b.base+'1118845377970998/messages',json={
+            'messaging_product':'whatsapp','to':sender,'type':'text',
+            'text':{'body':SUPPORT,'preview_url':False}})
+        response.raise_for_status()
+        print('COBROS support accepted',flush=True)
+
+
 async def handle(b,msg):
     now=int(time.time())
     sender=msg.get('from','')
     stamp=int(msg.get('timestamp',0))
     if not re.fullmatch(r'58[4]\d{9}',sender) or not -60<=now-stamp<3600: return
-    fields=parse(msg.get('text',{}).get('body',''),datetime.fromtimestamp(stamp,timezone(timedelta(hours=-4))).date())
-    if not fields: return
+    body=msg.get('text',{}).get('body','')
+    fields=parse(body,datetime.fromtimestamp(stamp,timezone(timedelta(hours=-4))).date())
     key=hmac.digest(b.secret,sender.encode(),'sha256').hex()
+    if not fields:
+        if needs_support(body):
+            await refer_support(b,sender,key,now)
+        return
     data=await asyncio.to_thread(collect,b.db,key,fields,now,stamp)
     if not data: return
     state='review'
