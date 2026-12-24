@@ -37,6 +37,16 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
+      - uses: actions/checkout@v4
+        with:
+          ref: 548c50bbb797511b5332f8c778c757ddebdea537
+          persist-credentials: false
+      - name: Check isolated payment tests
+        run: |
+          set -euo pipefail
+          php tests/wa.php
+          php -l public/rapidito_whatsapp.php
+          echo "ed57655c5c9df486168a4df8233bf7148415b5378bb738ea368d0b82ccec1543  public/banesco_api.php" | sha256sum -c -
       - name: Verify portal deployment host
         env:
           HOST: ${{ secrets.HOSTINGER_HOST }}
@@ -51,35 +61,44 @@ jobs:
           fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
           test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
           portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
-          "${portal[@]}" bash -se <<'ENDPHP'
-          cd ~/domains/wifirapidito.com/public_html
-          php -d display_errors=0 <<'PHP' 2>/dev/null
-          <?php
-          require 'config_wisphub.php';
-          require 'banesco_api.php';
-          function getR($path) {
-           $ch=curl_init(str_starts_with($path,'https:')?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
-           curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,CURLOPT_HTTPHEADER=>str_starts_with($path,'https:')?[]:['Authorization: Api-Key '.WISPHUB_TOKEN,'Accept: application/json']]);
-           $r=json_decode(curl_exec($ch),true);
-           if(curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($r)) throw new RuntimeException('query failed');
-           return $r;
-          }
-          function info($tag,$row,$keys){echo "CHECK $tag ".implode(',',array_intersect(explode(' ',$keys),array_keys((array)$row)))."\n";}
-          echo "CHECK bank ".(int)(BANESCO_ENV==='PROD').' '.(int)str_contains(file_get_contents('banesco_api.php'),'confirmedReference').' '.(int)str_contains(file_get_contents('banesco_api.php'),'RAPIDITO_STAFF_CRM')."\n";
-          try{$t=getR('https://ve.dolarapi.com/v1/dolares/oficial');info('rate',$t,'promedio fechaActualizacion');echo "CHECK current ".(int)(substr($t['fechaActualizacion'],0,10)===gmdate('Y-m-d'))."\n";}catch(Throwable $e){echo "CHECK rate unavailable\n";}
-          $c=getR('clientes/?limit=10');
-          info('clients',$c,'count results next');
-          $keys='nombre telefono celular telefono_adicional usuario id_cliente id_servicio estado servicio id_factura id saldo total cliente fecha_pago forma_pago referencia total_cobrado articulos pagos usuario_portal';
-          info('client',$c['results'][0],$keys);
-          echo "CHECK rateDate ".date('Y-m-d',strtotime($t['fechaActualizacion']))." server ".date('Y-m-d')."\n";
-          $keys.=' id_servicio nombre_cliente nombre_usuario usuario_cliente saldo_pendiente numero folio factura detalle total_factura cliente_nombre fecha_emision id_servicio_cliente fecha_vencimiento';
-          $c=getR('facturas/?estado=1&limit=15');
-          info('listed',$c['results'][0],$keys);
-          foreach($c['results'] as $i){
-           if(($i['total']??0)!=25)continue;
-           $f=getR('facturas/'.$i['id_factura'].'/');
-           echo "CHECK balances ".(int)($f['total_cobrado']==25).' '.(int)($f['saldo']==0).' '.(int)empty($f['pagos']).' '.(int)empty($f['id_pago']).' '.(int)empty($f['forma_pago']).' '.(int)empty($f['fecha_pago']).' '.(int)is_numeric($f['total_cobrado']).' '.(int)empty($f['total_cobrado']).' '.(int)empty($f['saldo'])."\n";
-           if(++$processed>=3)break;
-          }
-          PHP
-          ENDPHP
+
+          set -euo pipefail
+          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
+          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
+          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
+
+          rootdir=domains/wifirapidito.com
+          private=$rootdir/.wifi-rapidito-private
+          pub=$rootdir/public_html
+          test -n "$target"
+          vps(){ "${remote[@]}" "docker exec -i $target $1"; }
+          host(){ "${portal[@]}" "$1"; }
+          host "cd $pub && test ! -e rapidito_whatsapp.php && test -d ../.wifi-rapidito-private && test ! -e ../.wifi-rapidito-private/wa-key && php -r 'exit(extension_loaded(\"mbstring\")?0:1);'"
+          vps 'test ! -e /var/lib/rapidito-cobros/portal-key'
+          vps "sha256sum /app/rapidito_cobros.py" | grep -q '^cf7f6e370c266f8ca6d56dcfae9d0df405a8b7e0e6043cefa07ebd8e77610893 '
+          echo 'CHECK baselines'
+          host "umask 077; cat > $private/wa-bank.php && php -l $private/wa-bank.php" < public/banesco_api.php
+          host "umask 077; cat > $private/wa-service.php && php -l $private/wa-service.php" < public/rapidito_service.php
+          host "umask 077; cat > $private/wa-stage.php && php -l $private/wa-stage.php" < public/rapidito_whatsapp.php
+          host "cd $private && php -r 'require \"wa-bank.php\";exit(BANESCO_ENV===\"PROD\"?0:1);' 2>/dev/null"
+          echo 'CHECK bank_config'
+          secretfile=$(mktemp)
+          trap 'rm -f "$secretfile"' EXIT
+          openssl rand -hex 32 > "$secretfile"
+          host "umask 077; set -C; cat > $private/wa-key && chmod 400 $private/wa-key" < "$secretfile"
+          vps "sh -c 'umask 077; set -C; cat > /var/lib/rapidito-cobros/portal-key && chmod 400 /var/lib/rapidito-cobros/portal-key'" < "$secretfile"
+          host "mv $private/wa-stage.php $pub/rapidito_whatsapp.php"
+          echo 'CHECK portal_installed'
+          vps "python -B -" <<'PY'
+          import httpx,hmac,json,time,os,pathlib
+          url="https://www.wifirapidito.com/rapidito_whatsapp.php"
+          key=pathlib.Path('/var/lib/rapidito-cobros/portal-key').read_bytes().strip()
+          data=json.dumps(dict(probe=True,ts=int(time.time()),nonce=os.urandom(20).hex())).encode()
+          for valid in (False,True):
+              signature=hmac.digest(key,data,'sha256').hex() if valid else '0'*64
+              r=httpx.post(url,content=data,headers={'Content-Type':'application/json','X-Rapidito-Signature':signature},timeout=40,follow_redirects=False)
+              print('CHECK probe',valid,r.status_code,flush=True)
+              if valid: assert r.status_code==200 and r.json()['state']=='ready'
+              else: assert r.status_code==403
+          print("CHECK signed_ready")
+          PY
