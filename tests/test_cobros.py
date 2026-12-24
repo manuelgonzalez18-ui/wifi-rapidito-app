@@ -4,6 +4,23 @@ from vps.rapidito_cobros import *
 
 sample="Pago Movil exitoso\nReferencia 12345678\nMonto Bs 1500,00"
 class Test(unittest.IsolatedAsyncioTestCase):
+    def test_bdv(self):
+        lines = ["Comprobante de operación", "PagomóvilBDV Comercios",
+                 "1.250,00 Bs", "Fecha:                 01/01/2026",
+                 "Operación:           00123456789", "Banco:                 BANESCO"]
+        self.assertTrue(receipt("\n".join(lines)))
+        for label in ["PagomovilBDV", "Pago móvil BDV", "Pagomóvil"]:
+            self.assertTrue(receipt(label+"\n1.250,00 Bs\nOperación: 00123456789"))
+        for line in ["pendiente", "pago rechazado", "operación fallida"]:
+            self.assertFalse(receipt("\n".join(lines+[line])))
+        self.assertFalse(receipt("PagomóvilBDV Comercios 1.250,00 Bs"))
+        self.assertFalse(receipt("PagomóvilBDV Comercios Operación: 00123456789"))
+        img=Image.new("RGB",(720,1600),"white")
+        for n,line in enumerate(lines):
+            ImageDraw.Draw(img).text((45,80+n*115),line,font=ImageFont.truetype("DejaVuSans.ttf",36),fill="black")
+        f=io.BytesIO()
+        img.save(f,format="JPEG")
+        self.assertTrue(receipt(read_media(f.getvalue(),"image/jpeg")))
     def test_subscription(self):
         from vps.subscribe_cobros import run
         apps={"primary":["assistant"],WABA:["crm"]}
