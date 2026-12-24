@@ -428,7 +428,39 @@ async def follow_up(b,sender,key,now,body,has_fields=False):
         reply,tag=PAYMENT_GUIDE,'guide'
     else:
         reply,tag=MENU,'menu'
+    if current and current[1]=='partial' and has_fields:
+        reply='Gracias. Si envías los datos por separado, escribe *Titular* seguido de dos puntos y el nombre completo. También puedes enviar los seis datos juntos.\n\n'+READY
     await send_notice(b,sender,tag+':'+key,now,reply)
+
+def receipt_parts(body,today):
+    """Only after a receipt. Never infer a holder from unrelated chat text."""
+    if not isinstance(body,str) or len(body)>1500:
+        return {}
+    result={}
+    for line in body.strip().splitlines():
+        line=line.strip()
+        if not line:
+            continue
+        value=parse(line,today)
+        if not value:
+            raw=fold(line)
+            if raw in BANKS or re.fullmatch(r'0[0-9]{3}',raw) or raw.startswith('banco '):
+                label='Banco'
+            elif re.fullmatch(r'(?:58|0)?4[0-9]{9}',re.sub(r'[+() -]','',raw)):
+                label='Telefono'
+            elif raw=='hoy' or re.fullmatch(r'\d{1,2}[/-]\d{1,2}[/-]\d{4}',raw):
+                label='Fecha'
+            elif re.fullmatch(r'\d{1,10}\.\d{2}',raw):
+                label='Monto'
+            elif re.fullmatch(r'\d{6}',raw):
+                label='Referencia'
+            else:
+                return {}
+            value=parse(label+': '+line,today)
+        if not value or result.keys() & value.keys():
+            return {}
+        result.update(value)
+    return result
 
 async def handle(b,msg):
     now=int(time.time())
@@ -438,6 +470,10 @@ async def handle(b,msg):
     body=msg.get('text',{}).get('body','')
     fields=parse(body,datetime.fromtimestamp(stamp,timezone(timedelta(hours=-4))).date())
     key=hmac.digest(b.secret,sender.encode(),'sha256').hex()
+    if not fields and isinstance(body,str) and not needs_support(body) and not wants_promise(body):
+        receipt=await asyncio.to_thread(current_receipt,b.db,key,now)
+        if receipt and receipt[1]=='partial' and not await asyncio.to_thread(promise_store,b.db,key,'read',now):
+            fields=receipt_parts(body,datetime.fromtimestamp(stamp,CARACAS).date())
     if not fields or (set(fields)=={'holder','date'} and await asyncio.to_thread(promise_store,b.db,key,'read',now)):
         if wants_validation(body):
             mid=msg.get('id') or str(stamp)
