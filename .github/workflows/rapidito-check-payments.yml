@@ -37,7 +37,7 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Check receipt activity without customer data
+      - name: Install only tested BDV label fix and verify signed empty event
         shell: bash
         run: |
           set -euo pipefail
@@ -46,7 +46,50 @@ jobs:
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
           "${remote[@]}" "bash -se -- $target" <<'REMOTE'
           target="$1"
-          set -eu
-          docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$target" | awk '/^\/app(\/rapidito_cobros.py)?$/{print "CHECK mounted",$0}'
-          docker exec "$target" sh -c 'if [ "$(sha256sum /app/rapidito_cobros.py | cut -d" " -f1)" = 91d07f679790c7103e19ec4c9f0d5846301a3a603ac85445b0efe33c3afbae85 ]; then echo CHECK baseline; fi'
+          set -euo pipefail
+          docker exec -i "$target" python -B - <<'PY'
+          from pathlib import Path
+          import os, hashlib, shutil
+          p=Path('/app/rapidito_cobros.py')
+          old=p.read_bytes()
+          assert hashlib.sha256(old).hexdigest()=='91d07f679790c7103e19ec4c9f0d5846301a3a603ac85445b0efe33c3afbae85'
+          new=old.replace(b'pago movil|transferencia',rb'\bpago\s*movil(?:\s*bdv)?\b|transferencia')
+          assert hashlib.sha256(new).hexdigest()=='99011ea6bd05f695562fd5574cf01239ed07fa170f2521db3adbef69bbdc77cc'
+          ns={}
+          exec(compile(new,str(p),'exec'),ns)
+          sample='PagomovilBDV Comercios 1.250,00 Bs Operacion: 00123456789'
+          assert ns['receipt'](sample) and not ns['receipt'](sample+' rechazado')
+          backup=p.with_suffix('.before-bdv')
+          assert not backup.exists()
+          shutil.copy2(p,backup)
+          temp=p.with_suffix('.bdv-new')
+          with temp.open('xb') as f:
+              f.write(new)
+          os.chown(temp,p.stat().st_uid,p.stat().st_gid)
+          shutil.copymode(p,temp)
+          os.replace(temp,p)
+          print('CHECK installed')
+          PY
+          rollback(){
+            docker exec "$target" mv /app/rapidito_cobros.before-bdv /app/rapidito_cobros.py
+            docker restart "$target" >/dev/null
+          }
+          trap rollback ERR
+          docker restart "$target" >/dev/null
+          for attempt in $(seq 1 15); do
+            if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
+          import rapidito_cobros as b
+          import httpx,hmac
+          from pathlib import Path
+          assert b.receipt("PagomovilBDV Comercios 1.250,00 Bs Operacion: 00123456789")
+          data=b'{"object":"whatsapp_business_account","entry":[]}'
+          sig="sha256="+hmac.new(Path("/var/lib/rapidito-cobros/app-secret").read_bytes().strip(),data,"sha256").hexdigest()
+          r=httpx.post("https://webhook.wifirapidito.com/webhook",content=data,headers={"Content-Type":"application/json","X-Hub-Signature-256":sig},timeout=5)
+          assert r.status_code==200 and r.headers.get('x-rapidito-routing')=='billing-v1'
+          print("CHECK healthy")
+          PY
+            then trap - ERR; exit 0; fi
+            sleep 3
+          done
+          false
           REMOTE
