@@ -14,65 +14,47 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Verify portal deployment host
+      - name: Configure SSH for the existing Rapidito VPS
+        shell: bash
         env:
-          HOST: ${{ secrets.HOSTINGER_HOST }}
-          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
-          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          VPS_HOST: ${{ secrets.BOT_VPS_HOST }}
+          VPS_SSH_KEY_B64: ${{ secrets.BOT_VPS_SSH_KEY_B64 }}
+          VPS_PORT_RAW: ${{ secrets.BOT_VPS_PORT }}
         run: |
           set -euo pipefail
+          test -n "$VPS_HOST"
+          test -n "$VPS_SSH_KEY_B64"
+          VPS_PORT="$(printf '%s' "$VPS_PORT_RAW" | tr -d '[:space:]')"
+          if ! [[ "$VPS_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$VPS_PORT" -lt 1 ] || [ "$VPS_PORT" -gt 65535 ]; then VPS_PORT=22; fi
           mkdir -p ~/.ssh
-          umask 077
-          test -n "$KEY"
-          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
-          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
-          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
-          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
-          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
-          curl -fsSL https://raw.githubusercontent.com/manuelgonzalez18-ui/wifi-rapidito-app/08a8115a3b909f74a85e893fc49cadaf5a0f679d/public/rapidito_service.php -o service.php
-          echo "bf2fe894c158a3606b4ca4d4ae59744c0a946b8821fdee38088d16e7f2a569dd  service.php" | sha256sum -c -
-          "${portal[@]}" 'umask 077; cat > domains/wifirapidito.com/.wifi-rapidito-private/wa-name.stage' < service.php
-          "${portal[@]}" bash -se <<'ENDPHP'
-          cd ~/domains/wifirapidito.com/public_html
-          umask 077
-          private=../.wifi-rapidito-private
-          echo "3f75af16d58e3fa548573c2e822b0b738fce15c940ff26ff32b592be229b1ba2  $private/wa-service.php" | sha256sum -c -
-          echo "bf2fe894c158a3606b4ca4d4ae59744c0a946b8821fdee38088d16e7f2a569dd  $private/wa-name.stage" | sha256sum -c -
-          php -l "$private/wa-name.stage"
-          php -d display_errors=0 <<'PHP' 2>/dev/null
-          <?php
-          $_SERVER['REQUEST_METHOD']='POST';
-          $_SERVER['HTTP_HOST']='www.wifirapidito.com';
-          $_SERVER['HTTPS']='on';
-          define('RAPIDITO_STAFF_CRM',true);
-          require_once 'proxy_payments.php';
-          require_once 'crm_payment_lib.php';
-          require_once 'banesco_api.php';
-          require_once '../.wifi-rapidito-private/wa-name.stage';
-          function getR($path) {
-           $ch=curl_init(str_starts_with($path,'https:')?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
-           curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,CURLOPT_HTTPHEADER=>str_starts_with($path,'https:')?[]:['Authorization: Api-Key '.WISPHUB_TOKEN,'Accept: application/json']]);
-           $r=json_decode(curl_exec($ch),true);
-           if(curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($r)) throw new RuntimeException('query failed');
-           return $r;
-          }
-          
-          umask(0077);
-          $dir=paymentAuditPrivateDir();
-          crmCheck(BANESCO_ENV==='PROD' && rapiditoCrmEnabled(),'config');
-          
-          $rows=getR('clientes/?limit=100&offset=0')['results'];
-          $sample=null;
-          foreach($rows as $row)if(preg_match('/^[a-z]+ [a-z]+$/D',waName($row['nombre']))){$sample=$row;break;}
-          if(!$sample)exit(1);
-          try{
-           $start=time();
-           $id=waFind($sample['nombre'],'getR');
-           if($id!==(string)$sample['id_servicio'] || time()-$start>40)exit(1);
-           echo "CHECK directory_match\n";
-          }catch(DomainException $e){echo 'CHECK ambiguous '.(int)($e->getMessage()==='ambiguous')."\n";exit(1);}
-          PHP
-          cp -p "$private/wa-service.php" "$private/wa-before-name.php"
-          mv "$private/wa-name.stage" "$private/wa-service.php"
-          echo CHECK installed
-          ENDPHP
+          printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 --decode > ~/.ssh/rapidito_vps
+          chmod 600 ~/.ssh/rapidito_vps
+          ssh-keygen -y -f ~/.ssh/rapidito_vps >/dev/null
+          for i in 1 2 3; do ssh-keyscan -T 10 -t ed25519 -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null && break; sleep 4; done
+          echo "RAPIDITO_HOST=$VPS_HOST" >> "$GITHUB_ENV"
+          echo "RAPIDITO_PORT=$VPS_PORT" >> "$GITHUB_ENV"
+
+      - name: Verify SSH host identity
+        run: |
+          test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
+      - name: Reopen only the matched review session for a signed reply
+        run: |
+          set -euo pipefail
+          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
+          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
+          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
+          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
+          import sqlite3,datetime
+          t=int(datetime.datetime.fromisoformat("2026-12-24T13:23:00+00:00").timestamp())
+          db=sqlite3.connect("file:/var/lib/rapidito-cobros/claims.db?mode=rw",uri=True)
+          db.execute("BEGIN IMMEDIATE")
+          n=db.execute("select count(*) from claims where id like 'from:%' and ts>=? and ts<?",(t,t+60)).fetchone()[0]
+          print("CHECK unique",n==1)
+          if n==1 and db.execute("select 1 from sqlite_master where name='replies'").fetchone():
+              rows=db.execute("select state from replies where started>=? and started<?",(t,t+60)).fetchall()
+              assert rows==[('review',)]
+              updated=db.execute("update replies set state='partial',data='{}' where started>=? and started<? and state='review' and data='' and exists(select 1 from claims where id='from:'||replies.k and ts=replies.started)",(t,t+60))
+              assert updated.rowcount==1
+              db.commit()
+              print("CHECK retry_ready")
+          PY
