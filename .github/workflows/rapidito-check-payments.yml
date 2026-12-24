@@ -76,26 +76,17 @@ jobs:
           $c=getR('facturas/?estado=1&limit=15');
           info('listed',$c['results'][0],$keys);
           foreach($c['results'] as $i){
-           $f=getR('facturas/'.($i['id_factura']??$i['id']).'/');
-           info('invoice',$f,$keys);info('nested',$f['cliente']??[],$keys);info('item',$f['articulos'][0]??[],$keys);
-           $v=$f['articulos'][0]['servicio'];
-           info('svc',$v,$keys);
-           echo 'CHECK svc kind '.gettype($v).' '.(int)is_numeric($v).' '.(int)($v===$f['cliente']['usuario'])."\n";
-           $sid=$v['id_servicio'];
-           $r=getR('clientes/'.$sid.'/');
-           $saldo=getR('clientes/'.$sid.'/saldo/');
-           info('detail',$r,$keys);
-           info('saldo',$saldo['facturas'][0]??[],$keys);
-           echo "CHECK match ".(int)($f['cliente']['nombre']===$r['nombre']).' '.(int)($f['cliente']['usuario']===$r['usuario']).' '.(int)isset($saldo['facturas'][0]).' '.(int)($r['telefono']===$f['cliente']['telefono']).' '.(int)($f['saldo']==$f['total']).' '.(int)empty($f['referencia']).' '.(int)empty($f['fecha_pago'])."\n";
-           $keys.=' nombres apellidos datos_personales informacion_personal perfil datos_cliente detalle_cliente usuario_servicio saldo_actual cantidad valor precio precio_unitario descripcion';
-           info('detail-more',$r,$keys);info('item-more',$f['articulos'][0],$keys);
-           $a=$saldo['facturas'][0]; $f2=getR('facturas/'.$a['id'].'/');
-           echo "CHECK saldoFacts ".(int)($a['id']==$f2['id_factura']).' '.(int)($a['total']==$f2['total']).' '.(int)($f2['total']==25).' '.(int)($f2['total']==0).' '.(int)($f2['total_cobrado']==0).' '.(int)($f2['articulos'][0]['servicio']['id_servicio']==$sid).' '.(int)($f2['estado']==1).' '.(int)($f2['estado']==='Pendiente de pago')."\n";
-           foreach(['search','nombre','telefono'] as $k){
-           $cc=getR('clientes/?'.$k.'='.rawurlencode($k==='telefono'?$f['cliente']['telefono']:$f['cliente']['nombre']).'&limit=100');
-           echo "CHECK $k ".(int)in_array($sid,array_column($cc['results'],'id_servicio')).' '.(int)empty($cc['next'])."\n";
+           if(($i['total']??0)!=25)continue;
+           $f=getR('facturas/'.$i['id_factura'].'/');
+           $sid=$f['articulos'][0]['servicio']['id_servicio'];
+           $a=getR('clientes/'.$sid.'/saldo/')['facturas'][0];
+           $tel=preg_replace('/\D/','',$f['cliente']['telefono']);
+           echo "CHECK phone ".(int)str_starts_with($tel,'58').' '.(int)str_starts_with($tel,'04').' '.(int)(strlen($tel)==10)."\n";
+           echo "CHECK contract ".(int)($a['id']==$f['id_factura']).' '.(int)($a['total']==25).' '.(int)($f['total']==25).' '.(int)($f['saldo']==25).' '.(int)($f['total_cobrado']==0).' '.(int)empty($f['referencia']).' '.(int)(strtolower($f['estado'])==='pendiente de pago').' '.(int)(count($f['articulos'])===1)."\n";
+           foreach(['58','0',''] as $prefix){
+           $cc=getR('clientes/?telefono='.$prefix.substr($tel,-10).'&limit=100');
+           echo "CHECK phone-filter ".(int)in_array($sid,array_column($cc['results'],'id_servicio')).' '.(int)empty($cc['next']).' '.(int)($cc['results'][0]['nombre']===$f['cliente']['nombre'])."\n";
            }
-           echo "CHECK user ".(int)!empty($f['cliente']['telefono']).' '.(int)!empty($f['cliente']['nombre']).' '.(int)!empty($f['cliente']['usuario'])."\n";
            break;
           }
           PHP
