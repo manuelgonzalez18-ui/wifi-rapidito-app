@@ -46,18 +46,7 @@ jobs:
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
           "${remote[@]}" "bash -se -- $target" <<'REMOTE'
           target="$1"
-          set -eo pipefail
-          docker logs --since 2026-12-24T13:10:00Z --until 2026-12-24T13:13:00Z "$target" 2>&1 | awk '
-          /COBROS manual review HTTPStatusError/{http=1}
-          /COBROS manual review/{err=1}
-          /lookaside.fbsbx.com.*200 OK/{media=1}
-          /POST .webhook.*200 OK/{hook=1}
-          /POST .webhook.*403 Forbidden/{deny=1}
-          /1118845377970998.messages/{send=1}
-          END {print "CHECK webhook,denied,media,exception,http_error,send",hook+0,deny+0,media+0,err+0,http+0,send+0}'
-          docker exec -i "$target" python -B - <<'PY'
-          import rapidito_cobros as b,os,shutil
-          print("CHECK location",b.__file__ if b.__file__.startswith("/app/") else "alternate")
-          print("CHECK tools",all(shutil.which(x) for x in ["prlimit","tesseract","pdftotext","setpriv"]),os.access("/var/lib/rapidito-cobros",os.W_OK))
-          PY
+          set -eu
+          docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$target" | awk '/^\/app(\/rapidito_cobros.py)?$/{print "CHECK mounted",$0}'
+          docker exec "$target" sh -c 'if [ "$(sha256sum /app/rapidito_cobros.py | cut -d" " -f1)" = 91d07f679790c7103e19ec4c9f0d5846301a3a603ac85445b0efe33c3afbae85 ]; then echo CHECK baseline; fi'
           REMOTE
