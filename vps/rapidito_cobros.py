@@ -37,6 +37,13 @@ def receipt(text):
     s = " ".join(s.split())
     if re.search(r"rechazad|pendiente|fallid|reversad|anulad|cancelad|procesando|no (se )?(realiz|aprob|complet|proces)|insuficiente|error", s):
         return False
+    # A BDV screenshot can lose accents and reference digits in OCR.
+    # This match only asks for details, including the reference.
+    fields = ("fecha", "origen", "destino", "banco", "concepto", "identificaci")
+    if ("comprobante" in s and "comercios" in s
+            and re.search(r"\d[.,]\d\d\s*(?:bs|ves)\b", s)
+            and sum(label in s for label in fields) >= 3):
+        return True
     return all(re.search(pattern, s) for pattern in (
         r"\bpago\s*movil(?:\s*bdv)?\b|transferencia|pago realizado|operacion exitosa|comprobante de pago",
         r"(?:ref(?:erencia)?\b|operacion\b|transaccion\b)[^0-9]{0,24}\d{6,20}\b",
