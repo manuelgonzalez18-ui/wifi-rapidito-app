@@ -71,13 +71,20 @@ jobs:
           info('clients',$c,'count results next');
           $keys='nombre telefono celular telefono_adicional usuario id_cliente id_servicio estado servicio id_factura id saldo total cliente fecha_pago forma_pago referencia total_cobrado articulos pagos usuario_portal';
           info('client',$c['results'][0],$keys);
-          foreach($c['results'] as $r){
-           $saldo=getR('clientes/'.$r['id_servicio'].'/saldo/');
-           if(empty($saldo['facturas']))continue;
-           $i=$saldo['facturas'][0];info('saldo',$i,$keys);
+          echo "CHECK rateDate ".date('Y-m-d',strtotime($t['fechaActualizacion']))." server ".date('Y-m-d')."\n";
+          $keys.=' id_servicio nombre_cliente nombre_usuario usuario_cliente saldo_pendiente numero folio factura detalle total_factura cliente_nombre fecha_emision id_servicio_cliente fecha_vencimiento';
+          $c=getR('facturas/?estado=1&limit=15');
+          info('listed',$c['results'][0],$keys);
+          foreach($c['results'] as $i){
            $f=getR('facturas/'.($i['id_factura']??$i['id']).'/');
            info('invoice',$f,$keys);info('nested',$f['cliente']??[],$keys);info('item',$f['articulos'][0]??[],$keys);
-           echo "CHECK holder ".(int)(($f['cliente']['nombre']??'')===$r['nombre']).' '.(int)(($f['cliente']['usuario']??'')===$r['usuario']).' '.(int)(($f['cliente']['id_servicio']??'')==$r['id_servicio'])."\n"; break;
+           $sid=$f['id_servicio']??$f['cliente']['id_servicio']??$f['articulos'][0]['id_servicio']??null;
+           echo "CHECK pending ".(int)in_array(strtolower((string)$f['estado']),['1','pendiente','pendiente de pago'])."\n";
+           if(!$sid)break;
+           $r=getR('clientes/'.$sid.'/');
+           $saldo=getR('clientes/'.$sid.'/saldo/');
+           info('saldo',$saldo['facturas'][0]??[],$keys);
+           echo "CHECK match ".(int)(($f['cliente']['nombre']??'')===$r['nombre']).' '.(int)(($f['cliente']['usuario']??'')===$r['usuario'])."\n"; break;
           }
           PHP
           ENDPHP
