@@ -207,6 +207,164 @@ async def send_notice(b,sender,key,now,body):
         print('COBROS notice accepted',flush=True)
 
 
+CARACAS = timezone(timedelta(hours=-4))
+PROMISE_URL = 'https://www.wifirapidito.com/proxy_promises.php'
+REVIEW = 'No pude confirmar el registro de tu promesa. Por favor, solicita atención de un asesor en este chat antes de volver a intentarlo.'
+CLOSED = 'Las solicitudes de promesa de pago se reciben desde el día 13 hasta el último día de cada mes. Por favor, escríbenos durante ese plazo. 🤝'
+
+def promise_limit(today):
+    return (today.replace(day=28)+timedelta(days=4)).replace(day=5)
+
+def promise_prompt(today):
+    if today.day<13:
+        return CLOSED
+    return (f'¡Hola! 👋 Con gusto te ayudamos a solicitar una *promesa de pago* en Wifi Rapidito.\n\n'
+            '¿A nombre de quién está el servicio y qué día te comprometes a pagar?\n'
+            'Envíanos en un solo mensaje el *nombre completo del titular* en la primera línea y la *fecha de pago* (DD/MM/AAAA) en la segunda.\n\n'
+            f'Puedes elegir desde hoy hasta el *{promise_limit(today):%d/%m/%Y}*, inclusive. Debes tener una sola factura pendiente y escribir desde el número registrado. Para cancelar la solicitud, escribe *cancelar*.')
+
+def wants_promise(body):
+    s=' '.join(re.sub('[^a-z ]',' ',fold(body)).split())
+    return bool(re.search(r'\b(?:promesa(?: de pago)?|prorroga de pago|compromiso de pago)\b',s)
+                and not re.search(r'\b(?:no quiero|cancelar|anular|ya tengo|ya hice|consultar|estado de|incumpli|modificar|cambiar)\b',s))
+
+def promise_details(body,today):
+    s=re.sub(r'^(?:titular|nombre(?: del titular)?)\s*:\s*','',body.strip(),flags=re.I)
+    m=re.fullmatch(r"([^\W\d_]+(?:[ '\-]+[^\W\d_]+)+?)[,\s]+(?:(?:fecha(?: de pago)?|para)\s*:?\s*)?(?:el (?:dia |día )?)?(\d{1,2}(?:[/-]\d{1,2}(?:[/-]\d{4})?| (?:de )?[a-z]+(?: (?:de )?\d{4})?)?)",s,re.I)
+    if not m or len(m[1])>120:
+        return None
+    parts=re.split(r'[/-]| (?:de )?',fold(m[2]))
+    try:
+        day=int(parts[0])
+        end=promise_limit(today)
+        month=(end.month if day<=5 else today.month) if len(parts)==1 else (int(parts[1]) if parts[1].isdigit() else MONTHS.index(parts[1])+1)
+        year=int(parts[2]) if len(parts)==3 else (end.year if month==end.month else today.year)
+        due=today.replace(year=year,month=month,day=day)
+        return (m[1],due) if today<=due<=end else None
+    except ValueError:
+        return None
+
+def promise_name(name):
+    return ' '.join(unicodedata.normalize('NFC',name.lower()).translate(str.maketrans('áéíóúü','aeiouu')).split())
+
+async def promise_invoice(get,holder,sender):
+    seen=set()
+    found=[]
+    count=None
+    for page in range(40):
+        data=await get(f'clientes/?limit=300&offset={len(seen)}')
+        if page==0:
+            count=data['count']
+        if count!=data['count'] or not data['results']:
+            raise ValueError()
+        for c in data['results']:
+            sid=str(c['id_servicio'])
+            if sid in seen or not re.fullmatch('[1-9][0-9]{0,14}',sid):
+                raise ValueError()
+            seen.add(sid)
+            if promise_name(c['nombre'])==promise_name(holder):
+                phone=re.sub(r'[() +.-]','',str(c.get('telefono') or ''))
+                if phone in (sender,'0'+sender[2:],sender[2:]):
+                    found.append(sid)
+        if not data.get('next'):
+            break
+    if len(seen)!=count or data.get('next') or len(found)!=1:
+        return None,'No pude identificar un único servicio. Verifica el nombre completo del titular y escribe desde el WhatsApp registrado. Si necesitas ayuda, solicita atención de un asesor.'
+    sid=found[0]
+    balance=await get(f'clientes/{sid}/saldo/')
+    if balance.get('next'):
+        return None,REVIEW
+    bills=balance['facturas']
+    if not isinstance(bills,list):
+        raise ValueError()
+    if not bills:
+        return None,'No encontramos facturas pendientes para este servicio. No se registró ninguna promesa.'
+    if len(bills)>1:
+        return None,'Tienes más de una factura pendiente. Para solicitar una promesa, primero debes quedar con una sola factura por pagar.'
+    invoice=str(bills[0]['id'])
+    if not re.fullmatch('[1-9][0-9]{0,14}',invoice):
+        raise ValueError()
+    f=await get(f'facturas/{invoice}/')
+    if (str(f['id_factura'])!=invoice or promise_name(f['cliente']['nombre'])!=promise_name(holder)
+        or {str(a['servicio']['id_servicio']) for a in f['articulos']}!={sid}
+        or str(f['estado']).strip().lower() not in ('pendiente de pago','pendiente','1')
+        or any(v for k,v in f.items() if 'promesa' in k.lower())):
+        return None,REVIEW
+    return invoice,None
+
+def promise_store(db,key,action,now):
+    with sqlite3.connect(db,timeout=6) as c:
+        c.execute('BEGIN IMMEDIATE')
+        c.execute('CREATE TABLE IF NOT EXISTS promise_sessions(k TEXT PRIMARY KEY, ts INTEGER)')
+        c.execute('DELETE FROM promise_sessions WHERE ts<=?',(now-3600,))
+        if action=='start':
+            c.execute('INSERT OR REPLACE INTO promise_sessions VALUES(?,?)',(key,now))
+        elif action=='submit':
+            c.execute('CREATE TABLE IF NOT EXISTS promise_sent(k TEXT PRIMARY KEY, ts INTEGER)')
+            return c.execute('INSERT OR IGNORE INTO promise_sent VALUES(?,?)',(key,now)).rowcount==1
+        elif action=='close':
+            return c.execute('DELETE FROM promise_sessions WHERE k=?',(key,)).rowcount==1
+        else:
+            return c.execute('SELECT ts FROM promise_sessions WHERE k=?',(key,)).fetchone()
+
+async def register_promise(b,sender,holder,due,today):
+    async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+        async def get(path):
+            r=await client.get('https://api.wisphub.app/api/'+path,headers={'Authorization':'Api-Key '+os.environ['WISPHUB_API_KEY'],'Accept':'application/json'})
+            return r.raise_for_status().json()
+        invoice,reason=await promise_invoice(get,holder,sender)
+        if reason:
+            return reason
+        if today!=datetime.now(CARACAS).date() or today.day<13 or not today<=due<=promise_limit(today):
+            return CLOSED
+        lock=hmac.digest(b.secret,('promise:'+invoice).encode(),'sha256').hex()
+        if not await asyncio.to_thread(promise_store,b.db,lock,'submit',int(time.time())):
+            return 'Ya recibimos una solicitud para esta factura. Para verificar su estado, solicita atención de un asesor.'
+        r=await client.post(PROMISE_URL,json={'id_factura':int(invoice),'fecha_limite':due.isoformat(),'accion':0,'comentarios':'Promesa solicitada por WhatsApp'})
+        if r.status_code==423:
+            return 'Tu servicio tiene una restricción temporal para nuevas promesas. Solicita atención de un asesor para consultar los detalles.'
+        if r.status_code not in (200,201):
+            return REVIEW
+        result=r.json()
+        if not isinstance(result,dict) or not result or result.get('error') or result.get('errors') or result.get('success') is False:
+            return REVIEW
+        if str(result.get('id_factura',invoice))!=invoice or str(result.get('fecha_limite',due.isoformat()))[:10]!=due.isoformat():
+            return REVIEW
+        if not (result.get('id_promesa') or result.get('id') or result.get('success') is True or r.status_code==201):
+            return REVIEW
+        return f'✅ WispHub registró tu promesa de pago para el *{due:%d/%m/%Y}*. Recuerda pagar a más tardar ese día y enviarnos tu comprobante. ¡Gracias por tu compromiso!'
+
+async def promise_chat(b,msg,sender,key,body,now,stamp):
+    today=datetime.fromtimestamp(now,CARACAS).date()
+    sent=datetime.fromtimestamp(stamp,CARACAS).date()
+    async def store(action):
+        return await asyncio.to_thread(promise_store,b.db,key,action,now)
+    if wants_promise(body):
+        if today.day<13 or sent.day<13 or sent.month!=today.month:
+            return CLOSED
+        await store('start')
+        return promise_prompt(today)
+    if len(body)>250 or not (session:=await store('read')):
+        return
+    if stamp<session[0]-2:
+        return
+    if fold(body.strip()) in ('cancelar','cancelar solicitud','cancelar promesa','cancelar promesa de pago'):
+        await store('close')
+        return 'Solicitud cancelada. No se registró ninguna promesa.'
+    if today.day<13 or datetime.fromtimestamp(session[0],CARACAS).date().month!=today.month:
+        await store('close')
+        return CLOSED
+    details=promise_details(body,today)
+    if not details:
+        return f'Para continuar, escribe el nombre completo del titular y debajo la fecha de pago entre el {today:%d/%m/%Y} y el {promise_limit(today):%d/%m/%Y}. Usa DD/MM/AAAA. Para salir, escribe *cancelar*.'
+    if not await store('close'):
+        return
+    try:
+        return await register_promise(b,sender,*details,today)
+    except Exception:
+        print('COBROS promise review',flush=True)
+        return REVIEW
+
 async def handle(b,msg):
     now=int(time.time())
     sender=msg.get('from','')
@@ -215,13 +373,19 @@ async def handle(b,msg):
     body=msg.get('text',{}).get('body','')
     fields=parse(body,datetime.fromtimestamp(stamp,timezone(timedelta(hours=-4))).date())
     key=hmac.digest(b.secret,sender.encode(),'sha256').hex()
-    if not fields:
+    if not fields or (set(fields)=={'holder','date'} and await asyncio.to_thread(promise_store,b.db,key,'read',now)):
         if wants_validation(body):
             mid=msg.get('id') or str(stamp)
             notice=hmac.digest(b.secret,('guide:'+key+':'+mid).encode(),'sha256').hex()
             await send_notice(b,sender,notice,now,PAYMENT_GUIDE)
         elif needs_support(body):
             await send_notice(b,sender,key,now,SUPPORT)
+        elif isinstance(body,str) and len(body)<=500:
+            reply=await promise_chat(b,msg,sender,key,body,now,stamp)
+            if reply:
+                mid=msg.get('id') or str(stamp)+body
+                notice=hmac.digest(b.secret,('promise-msg:'+key+':'+mid).encode(),'sha256').hex()
+                await send_notice(b,sender,notice,now,reply)
         return
     data=await asyncio.to_thread(collect,b.db,key,fields,now,stamp)
     if not data: return
