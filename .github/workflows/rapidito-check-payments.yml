@@ -41,7 +41,11 @@ jobs:
           set -euo pipefail
           ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST" 'bash -s' <<'REMOTE'
           set -eu
-          docker exec -i bot_backend python -B - <<'PY'
+          target="$(docker ps --filter publish=5000 --format '{{.Names}}' | head -n 1)"
+          test -n "$target"
+          if [ "$target" = bot_backend ]; then echo CHECK primary; else echo CHECK fallback; fi
+          if getent hosts graph.facebook.com >/dev/null; then echo CHECK host_dns_ok; fi
+          docker exec -i "$target" python -B - <<'PY'
           import json,os,re,urllib.request,ast,pathlib
           def check(label, value):
               print("CHECK",label,int(bool(value)))
@@ -64,6 +68,12 @@ jobs:
                       for line in node.value.splitlines():
                           if "pago" in line.lower() and "promesa" not in line.lower() and re.match(r"^\s*[*_ ]?[0-9]",line):
                               print("CHECK payment_option",re.search("[0-9]",line)[0])
+          import socket
+          for domain in ("graph.facebook.com","wifirapidito.com"):
+              try:
+                  check(domain,socket.getaddrinfo(domain,443))
+              except OSError as e:
+                  print("CHECK dns",domain,e.errno)
           phone=os.environ.get("META_PHONE_NUMBER_ID","")
           token=os.environ.get("META_ACCESS_TOKEN","")
           version=os.environ.get("META_GRAPH_VERSION","v23.0")
@@ -88,9 +98,9 @@ jobs:
           else:
               check("meta_config",False)
           PY
-          docker logs --since 24h --tail 3000 bot_backend 2>&1 | awk '
-          /graph.facebook.com.*messages.*20[01]|message_sent=true|meta_status=200/ {sent++}
-          /POST \/webhook.*200/ {inbound++}
+          docker logs --since 24h --tail 10000 "$target" 2>&1 | awk '
+          /RAPIDITO_META_SEND_ACCEPTED|graph.facebook.com.*messages.*20[01]|message_sent=true|meta_status=200/ {sent++}
+          /RAPIDITO_META_INBOUND|POST \/webhook.*200/ {inbound++}
           /graph.facebook.com.*messages.*[45][0-9][0-9] / {failed++}
           /proxy_payments.php.*200/ {portal++}
           END {print "CHECK recent_http_matches meta_success inbound meta_errors portal",sent+0,inbound+0,failed+0,portal+0}'
