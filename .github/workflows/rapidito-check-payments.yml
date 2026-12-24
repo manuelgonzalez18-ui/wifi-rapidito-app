@@ -37,85 +37,47 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Check reply processing status only
+      - name: Install support routing on billing line
         run: |
           set -euo pipefail
           remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
           target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
-          import sqlite3,datetime
-          t=int(datetime.datetime.fromisoformat("2026-12-24T13:23:00+00:00").timestamp())
-          db=sqlite3.connect("file:/var/lib/rapidito-cobros/claims.db?mode=ro",uri=True)
-          n=db.execute("select count(*) from claims where id like 'from:%' and ts>=? and ts<?",(t,t+60)).fetchone()[0]
-          print("CHECK unique",n==1)
-          if n==1 and db.execute("select 1 from sqlite_master where name='replies'").fetchone():
-              rows=db.execute("select state from replies where started>=? and started<?",(t,t+60)).fetchall()
-              for s in ('partial','checking','review','registered','reserved','submitted'):
-                  print("CHECK",s,rows==[(s,)])
+          curl -fsSL "https://raw.githubusercontent.com/manuelgonzalez18-ui/wifi-rapidito-app/71c20c1c8e1ddc9e2e3c211e3d781b4f822ef21d/vps/rapidito_reply.py" -o reply.py
+          echo 'd85b8c60cb7ea50b13d29f99b9e9e009bef20b013efdc296393f1e9c53ac9086  reply.py' | sha256sum -c -
+          "${remote[@]}" "docker exec -i $target sh -c 'cat > /app/rapidito_reply.stage'" < reply.py
+          "${remote[@]}" "bash -se -- $target" <<'REMOTE'
+          target="$1"
+          set -eo pipefail
+          docker exec -i "$target" python -B - <<'PY'
+          import hashlib,pathlib,datetime,shutil,os
+          p=pathlib.Path('/app/rapidito_reply.py')
+          q=p.with_suffix('.stage')
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='2ad13c6ee734629860b3bbdae8ba1b61a7615bfee66fb3bfb0187655991ae560'
+          assert hashlib.sha256(q.read_bytes()).hexdigest()=='d85b8c60cb7ea50b13d29f99b9e9e009bef20b013efdc296393f1e9c53ac9086'
+          mod={}
+          exec(compile(q.read_bytes(),str(q),'exec'),mod)
+          assert mod['parse']('Cliente Prueba\n24 de diciembre\nBanco Venezuela\n04120000000\n1234.50\nReferencia\n7000123',datetime.date(2026,12,24))['reference']=='000123'
+          assert mod['needs_support']('quiero cambiar la clave') and mod['needs_support']('no tengo internet') and not mod['needs_support']('falla el pago')
+          assert 'https://wa.me/584242268245' in mod['SUPPORT']
+          shutil.copy2(p,p.with_suffix('.before-support'))
+          os.replace(q,p)
+          print('CHECK parser_installed')
           PY
-      - name: Verify portal deployment host
-        env:
-          HOST: ${{ secrets.HOSTINGER_HOST }}
-          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
-          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
-        run: |
-          set -euo pipefail
-          umask 077
-          test -n "$KEY"
-          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
-          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
-          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
-          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
-          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
-          "${portal[@]}" bash -se <<'ENDPHP'
-          cd ~/domains/wifirapidito.com/public_html
-          php -d display_errors=0 <<'PHP' 2>/dev/null
-          <?php
-          $_SERVER['REQUEST_METHOD']='POST';
-          $_SERVER['HTTP_HOST']='www.wifirapidito.com';
-          $_SERVER['HTTPS']='on';
-          define('RAPIDITO_STAFF_CRM',true);
-          require_once 'proxy_payments.php';
-          require_once 'crm_payment_lib.php';
-          require_once 'banesco_api.php';
-          require_once '../.wifi-rapidito-private/wa-service.php';
-          function getR($path) {
-           $ch=curl_init(str_starts_with($path,'https:')?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
-           curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,CURLOPT_HTTPHEADER=>str_starts_with($path,'https:')?[]:['Authorization: Api-Key '.WISPHUB_TOKEN,'Accept: application/json']]);
-           $r=json_decode(curl_exec($ch),true);
-           if(curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($r)) throw new RuntimeException('query failed');
-           return $r;
-          }
-          
-          umask(0077);
-          $dir=paymentAuditPrivateDir();
-          crmCheck(BANESCO_ENV==='PROD' && rapiditoCrmEnabled(),'config');
-          $from=strtotime('2026-12-24T14:34:50Z');
-          if(is_file("$dir/wa-stages.log")){
-           $stages=[];
-           foreach(file("$dir/wa-stages.log",FILE_IGNORE_NEW_LINES) as $l){
-            [$t,$code]=explode(' ',$l,2);
-            if($t>=$from)$stages[]=$code;
-           }
-           foreach(['directory','not_found','ambiguous','balance','invoice mismatch','rate or amount','bank','bank details','ambiguous credit','invoice_ok','bank_ok','submitted','registered','review','changed','audit'] as $code)if(in_array($code,$stages,true))echo "CHECK $code\n";
-          }
-          $records=[];
-          if(is_file(paymentAuditStorePath())){
-           $fp=fopen(paymentAuditStorePath(),'r');
-           while(($line=fgets($fp))!==false){
-            $r=json_decode($line,true);
-            if(($r['source']??'')==='whatsapp_bot' && strtotime($r['created_at'])>=$from)$records[]=$r;
-           }
-          }
-          echo 'CHECK unique_record '.(int)(count($records)===1)."\n";
-          if(count($records)===1){
-           $r=$records[0];
-           $sid=$r['service_id'];$invoice=$r['invoice_id'];
-           if(!ctype_digit($sid)||!ctype_digit($invoice))exit(1);
-           $f=getR("facturas/$invoice/");
-           $c=getR("clientes/$sid/");
-           echo 'CHECK paid '.(int)(strtolower($f['estado'])==='pagada').' ref '.(int)str_ends_with((string)$f['referencia'],$r['reference']).' active '.(int)(strtolower($c['estado'])==='activo').' service '.(int)($f['articulos'][0]['servicio']['id_servicio']==$sid)."\n";
-          }
-          PHP
-          ENDPHP
+          docker restart "$target" >/dev/null
+          for i in {1..15}; do
+           if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
+          import rapidito_reply,httpx,hmac,pathlib
+          data=b'{"object":"whatsapp_business_account","entry":[]}'
+          sig='sha256='+hmac.digest(pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes().strip(),data,'sha256').hex()
+          r=httpx.post('https://webhook.wifirapidito.com/webhook',content=data,headers={'Content-Type':'application/json','X-Hub-Signature-256':sig},timeout=6)
+          assert r.status_code==200 and r.headers.get('x-rapidito-routing')=='billing-v1'
+          print("CHECK healthy")
+          PY
+           then exit 0; fi
+           sleep 3
+          done
+          docker exec "$target" mv /app/rapidito_reply.before-support /app/rapidito_reply.py
+          docker restart "$target" >/dev/null
+          exit 1
+          REMOTE
