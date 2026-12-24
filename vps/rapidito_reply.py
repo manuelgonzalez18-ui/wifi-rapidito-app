@@ -391,6 +391,45 @@ async def promise_chat(b,msg,sender,key,body,now,stamp):
         print('COBROS promise review',flush=True)
         return REVIEW
 
+MENU = ('¡Hola! 👋 Soy Rapidito, el asistente de *Wifi Rapidito*. ¿En qué puedo ayudarte?\n\n'
+        'Escribe *validar pago*, *promesa de pago* o *soporte técnico*. Si ya pagaste, puedes enviar una foto legible del comprobante.')
+READY = ('Recibimos tu comprobante. Para continuar, envía en un solo mensaje estos datos, uno por línea y en este orden.\n\n'
+         'Nombre completo del titular\nFecha del pago (DD/MM/AAAA)\nCódigo del banco de origen (4 dígitos)\n'
+         'Teléfono del Pago Móvil\nMonto en Bs con dos decimales (ejemplo 23724.16)\nÚltimos 6 dígitos de la referencia')
+RESULTS = {
+    'registered':'✅ Tu pago quedó registrado y WispHub confirmó que el servicio está activo. ¡Gracias por tu pago!',
+    'submitted':'El banco confirmó el pago. Aún falta confirmar el registro y la activación en WispHub. No repitas el pago.',
+    'checking':'Estamos verificando tu pago. No necesitas enviarlo nuevamente.',
+    'review':'No pude confirmar el registro de tu pago. Solicita la revisión de un asesor en este chat. No vuelvas a pagar.',
+    'reserved':'El registro de tu pago necesita revisión de un asesor. No repitas el pago ni el reporte.'
+}
+
+def current_receipt(db,key,now):
+    with sqlite3.connect(db,timeout=5) as c:
+        tables={x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'claims' not in tables:
+            return None
+        row=c.execute("SELECT ts FROM claims WHERE id=? AND ts>?",('from:'+key,now-86400)).fetchone()
+        if not row:
+            return None
+        state=c.execute('SELECT state FROM replies WHERE k=? AND started=?',(key,row[0])).fetchone() if 'replies' in tables else None
+        return (row[0],state[0] if state else 'partial')
+
+async def follow_up(b,sender,key,now,body,has_fields=False):
+    s=' '.join(re.sub('[^a-z0-9]+',' ',fold(body)).split())
+    if not has_fields and (not s or s in ('ok','gracias','muchas gracias','listo','perfecto','de acuerdo','ok gracias','entendido','cancelar')):
+        return
+    current=await asyncio.to_thread(current_receipt,b.db,key,now)
+    if current and (has_fields or current[1]=='partial' or re.search(r'\b(pago|pague|pagado|referencia|comprobante|validar|activar|validaron|registro|transferencia)\b',s)):
+        started,state=current
+        reply=RESULTS.get(state,READY)
+        tag=f'receipt:{started}:{state}'
+    elif has_fields or re.search(r'\b(pague|comprobante|reportar mi pago|validen mi pago|hice el pago)\b',s):
+        reply,tag=PAYMENT_GUIDE,'guide'
+    else:
+        reply,tag=MENU,'menu'
+    await send_notice(b,sender,tag+':'+key,now,reply)
+
 async def handle(b,msg):
     now=int(time.time())
     sender=msg.get('from','')
@@ -403,7 +442,10 @@ async def handle(b,msg):
         if wants_validation(body):
             mid=msg.get('id') or str(stamp)
             notice=hmac.digest(b.secret,('guide:'+key+':'+mid).encode(),'sha256').hex()
-            await send_notice(b,sender,notice,now,PAYMENT_GUIDE)
+            if await asyncio.to_thread(current_receipt,b.db,key,now):
+                await follow_up(b,sender,key,now,body,True)
+            else:
+                await send_notice(b,sender,notice,now,PAYMENT_GUIDE)
         elif needs_support(body):
             await send_notice(b,sender,key,now,SUPPORT)
         elif isinstance(body,str) and len(body)<=500:
@@ -412,16 +454,25 @@ async def handle(b,msg):
                 mid=msg.get('id') or str(stamp)+body
                 notice=hmac.digest(b.secret,('promise-msg:'+key+':'+mid).encode(),'sha256').hex()
                 await send_notice(b,sender,notice,now,reply)
+            else:
+                await follow_up(b,sender,key,now,body)
         return
     data=await asyncio.to_thread(collect,b.db,key,fields,now,stamp)
-    if not data: return
+    if not data:
+        if msg.get('id'):
+            await follow_up(b,sender,key,now,body,True)
+        return
     state='review'
     try:
         secret=(Path(b.db).parent/'portal-key').read_bytes().strip()
         if len(secret)!=64: raise ValueError()
         result=await portal(dict(data,sender=sender,ts=now,nonce=os.urandom(20).hex()),secret)
         if result in ('registered','submitted','review','reserved'): state=result
+    except (OSError,httpx.HTTPError,ValueError,KeyError,TypeError):
+        state='review'
     finally:
         with sqlite3.connect(b.db) as c:
             c.execute("UPDATE replies SET state=? WHERE k=? AND state='checking'",(state,key))
         print("COBROS validation",state,flush=True)
+
+    await follow_up(b,sender,key,int(time.time()),body,True)
