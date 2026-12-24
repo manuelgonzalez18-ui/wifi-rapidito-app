@@ -86,3 +86,15 @@ function waRegister($data,$fetch,$credit,$reserve,$register,$audit) {
         'wisphub_status'=>$status]),'audit');
     return $status;
 }
+
+function waCredit($result) {
+    crmCheck(($result['success']??false)===true,'bank');
+    $rows=$result['data']['transactionDetail']??null;
+    crmCheck(is_array($rows),'bank details');
+    $credits=array_values(array_filter(array_is_list($rows)?$rows:[$rows],
+        static fn($r)=>is_array($r) && strtoupper((string)($r['trnType']??''))==='CR'));
+    crmCheck(count($credits)===1,'ambiguous credit');
+    $c=$credits[0];
+    return ['success'=>true,'amount'=>$c['amount']??null,'date'=>$c['trnDate']??'',
+        'confirmedReference'=>$c['referenceNumber']??''];
+}
