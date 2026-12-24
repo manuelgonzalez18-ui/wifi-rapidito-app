@@ -37,47 +37,20 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Verify portal deployment host
-        env:
-          HOST: ${{ secrets.HOSTINGER_HOST }}
-          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
-          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+      - name: Check reply processing status only
         run: |
           set -euo pipefail
-          umask 077
-          test -n "$KEY"
-          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
-          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
-          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
-          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
-          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
-          "${portal[@]}" bash -se <<'ENDPHP'
-          cd ~/domains/wifirapidito.com/public_html
-          php -d display_errors=0 <<'PHP' 2>/dev/null
-          <?php
-          require 'config_wisphub.php';
-          require 'crm_payment_lib.php';
-          require '../.wifi-rapidito-private/wa-service.php';
-          function getR($path) {
-           $ch=curl_init(str_starts_with($path,'https:')?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
-           curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,CURLOPT_HTTPHEADER=>str_starts_with($path,'https:')?[]:['Authorization: Api-Key '.WISPHUB_TOKEN,'Accept: application/json']]);
-           $r=json_decode(curl_exec($ch),true);
-           if(curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($r)) throw new RuntimeException('query failed');
-           return $r;
-          }
-          foreach(getR('facturas/?estado=1&limit=15')['results'] as $i) {
-           if(($i['total']??0)!=25) continue;
-           $f=getR('facturas/'.$i['id_factura'].'/');
-           $tel=waPhone($f['cliente']['telefono']);
-           if(!$tel)continue;
-           $name=$f['cliente']['nombre'];
-           try {
-           $sid=waFind($tel,$name,'getR');
-           echo "CHECK service_match ".(int)($sid==$f['articulos'][0]['servicio']['id_servicio'])."\n";
-           $due=waDue($sid,$tel,$name,'getR');
-           echo "CHECK invoice_match ".(int)($due[0]==$f['id_factura'])."\n";
-           }catch(DomainException $e){echo "CHECK requires_review\n";}
-           break;
-          }
-          PHP
-          ENDPHP
+          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
+          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
+          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
+          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
+          import sqlite3,datetime
+          t=int(datetime.datetime.fromisoformat("2026-12-24T13:23:00+00:00").timestamp())
+          db=sqlite3.connect("file:/var/lib/rapidito-cobros/claims.db?mode=ro",uri=True)
+          n=db.execute("select count(*) from claims where id like 'from:%' and ts>=? and ts<?",(t,t+60)).fetchone()[0]
+          print("CHECK unique",n==1)
+          if n==1 and db.execute("select 1 from sqlite_master where name='replies'").fetchone():
+              rows=db.execute("select state from replies where started>=? and started<?",(t,t+60)).fetchall()
+              for s in ('partial','checking','review','registered','reserved','submitted'):
+                  print("CHECK",s,rows==[(s,)])
+          PY
