@@ -9,25 +9,25 @@ foreach(['ok','zero','wrong','changed','duplicate','partial','mismatch','short',
         'amount'=>$case==='short'?'123.00':($case==='invalid'?'2500,00':'2500.00'),'reference'=>'001234'];
     $row=['telefono'=>$phone,'nombre'=>'Cliénte Prueba','id_servicio'=>99,'usuario'=>'test'];
     $fetch=function($path)use($row,$case,&$calls,&$post){
-        if(str_starts_with($path,'https:'))return ['fechaActualizacion'=>gmdate('c'),'promedio'=>100];
+        if(str_starts_with($path,'https:'))return [['fecha'=>$GLOBALS['day'],'fuente'=>'oficial','promedio'=>100]];
         if(str_starts_with($path,'clientes/?limit='))return ['count'=>$case==='ambiguous'?2:1,'results'=>$case==='ambiguous'?[$row,['id_servicio'=>12]+$row]:[$row]];
         if(str_ends_with($path,'saldo/'))return ['facturas'=>[['id'=>7,'total'=>$case==='zero'?0:25]]];
         if($path==='clientes/99/')return ['estado'=>'Activo','id_servicio'=>99];
         $calls++;
         return ['id_factura'=>7,'cliente'=>$case==='other'?['nombre'=>'Otro']+$row:$row,
-          'total'=>25,'total_cobrado'=>$case==='partial'?12:25,'articulos'=>[['servicio'=>['id_servicio'=>99]]],
+          'fecha_emision'=>$GLOBALS['day'],'total'=>$case==='zero'?0:25,'total_cobrado'=>$case==='partial'?12:($case==='zero'&&!$post?0:25),'articulos'=>[['servicio'=>['id_servicio'=>99]]],
           'estado'=>$post||($calls===2&&$case==='changed')?'Pagada':'Pendiente de pago','referencia'=>$post?'001234':''];
     };
     $credit=fn($f)=>['success'=>$case!=='credit','confirmedReference'=>$case==='wrong'?'001235':'123001234','date'=>$case==='date'?'2020-01-01':$day,'amount'=>$case==='mismatch'?10:2500];
     $reserve=function()use(&$lock,$case){crmCheck($case!=='duplicate','duplicate');$lock=true;};
     $register=function($id,$ref,$date,$method,$amount,$user)use(&$post,&$lock){
-        if(!$lock||$ref!=='001234'||$method!==16749||$id!=='7'||$amount!=='2500.00')throw new Exception('payload');
+        if(!$lock||$ref!=='001234'||$method!==16749||$id!=='7'||$amount!=='25.00')throw new Exception('payload');
         ++$post;return ['success'=>true];
     };
     if($case==='ok'){$crmFetch=$fetch;$crmData=$data;}
     try{$result=waRegister($data,$fetch,$credit,$reserve,$register,fn($a)=>true);}
     catch(DomainException $e){$result='review';}
-    if($post!==(int)($case==='ok')||$result!==($case==='ok'?'registered':'review'))throw new Exception($case);
+    if($post!==(int)(in_array($case,['ok','zero']))||$result!==(in_array($case,['ok','zero'])?'registered':'review'))throw new Exception($case);
 }
 echo "CHECK 13 cases passed\n";
 $credit=['trnType'=>'CR','amount'=>2500,'referenceNumber'=>'000123456','trnDate'=>$day];
@@ -69,3 +69,46 @@ foreach(['ok','invoice','service','reference','missing','duplicate','no_credit']
     if($post!==(int)($mode==='ok')||($mode==='ok'&&($result!=='registered'||$record['source']!=='crminbox'||$record['crm_chat']!==$fields['chat'])))throw new Exception('crm '.$mode);
 }
 echo "CHECK CRM registration guards passed\n";
+
+$rates=[
+    ['fuente'=>'oficial','fecha'=>'2024-01-08','promedio'=>110],
+    ['fuente'=>'oficial','fecha'=>'2024-01-05','promedio'=>100],
+];
+foreach ([
+    ['2024-01-05','2475.00',true], ['2024-01-05','2525.00',true],
+    ['2024-01-05','2474.99',false], ['2024-01-05','2525.01',false],
+    ['2024-01-07','2500.00',true], ['2024-01-07','2750.00',false],
+    ['2024-01-08','2750.00',true], ['2024-01-09','2750.00',false],
+    ['2024-01-04','2500.00',false], ['2024-02-30','2750.00',false],
+    ['2099-01-01','2750.00',false],
+] as [$paid,$amount,$expected]) {
+    try { waCheckMonthly($paid,$amount,fn($url)=>$rates); $ok=true; }
+    catch(DomainException $e) { $ok=false; }
+    if($ok!==$expected)throw new Exception('boundary or effective date');
+}
+foreach([[],array_merge($rates,$rates),[['fuente'=>'paralelo','fecha'=>'2024-01-05','promedio'=>100]]] as $bad) {
+    try { waRate('2024-01-05',$bad); throw new Exception('bad rate accepted'); }
+    catch(DomainException $e){}
+}
+foreach(['valid','different','before_invoice','already_paid','wrong_usd'] as $scenario) {
+    $case='ok';$post=0;$lock=false;$record=null;
+    $input=$fields;
+    $input['date']='2024-01-07';
+    $input['amount']='2475.00';
+    $read=function($path)use($crmFetch,$rates,$scenario,&$post){
+        if($path==='https://ve.dolarapi.com/v1/historicos/dolares/oficial')return $rates;
+        $res=$crmFetch($path);
+        if($path==='facturas/7/') {
+            $res['fecha_emision']=$scenario==='before_invoice'?'2024-01-08':'2024-01-01';
+            if($scenario==='already_paid')$res['estado']='Pagada';
+            if($post && $scenario==='wrong_usd')$res['total_cobrado']=2475;
+        }
+        return $res;
+    };
+    $verify=fn($f)=>['success'=>true,'confirmedReference'=>'123001234','date'=>$f['date'],'amount'=>$scenario==='different'?'2475.01':'2475.00'];
+    try{$state=crmAutoRegister($input,$read,$verify,$lockFn,$register,function($r)use(&$record){$record=$r;return true;});}
+    catch(DomainException $e){$state='review';}
+    $want=match($scenario){'valid'=>'registered','wrong_usd'=>'submitted',default=>'review'};
+    if($state!==$want || $post!==(int)($want!=='review') || ($post && $record['banesco_amount']!=='2475.00'))throw new Exception($scenario);
+}
+echo "CHECK historical rates, tolerance, currency and exact bank reconciliation passed\n";

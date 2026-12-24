@@ -46,7 +46,7 @@ try {
 }
 
 function crmReadPaymentData($path) {
-    $rate=$path==='https://ve.dolarapi.com/v1/dolares/oficial';
+    $rate=in_array($path,['https://ve.dolarapi.com/v1/dolares/oficial','https://ve.dolarapi.com/v1/historicos/dolares/oficial'],true);
     crmCheck($rate || preg_match('~^(?:clientes/\?limit=300&offset=\d+|clientes/\d+/(?:saldo/)?|facturas/\d+/)$~D',$path),'path');
     $ch=curl_init($rate?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
     curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,

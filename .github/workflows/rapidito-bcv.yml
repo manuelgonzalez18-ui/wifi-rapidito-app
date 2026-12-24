@@ -1,0 +1,89 @@
+name: Rapidito BCV payment verification
+on:
+  push:
+    branches: [feat/rapidito-cobros-firmados]
+    paths: ['public/rapidito_service.php', 'public/crm_inbox.php', '.github/workflows/rapidito-bcv.yml']
+permissions:
+  contents: read
+concurrency: rapidito-bcv-deploy
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test rate and bank guards
+        run: |
+          php -l public/crm_inbox.php
+          php tests/wa.php
+      - name: Deploy and verify on Hostinger
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOSTINGER_SSH_KEY" | tr -d '\r' > ~/.ssh/rapidito_release
+          ssh-keyscan -T 10 -p 65002 -H "$HOSTINGER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          remote() { ssh -i ~/.ssh/rapidito_release -p 65002 "$HOSTINGER_USER@$HOSTINGER_HOST" "$@"; }
+          private='domains/wifirapidito.com/.wifi-rapidito-private'
+          tar -C public -cf - rapidito_service.php crm_inbox.php | remote "set -eu; umask 077; cd $private; mkdir bcv-$GITHUB_SHA; cd bcv-$GITHUB_SHA; tar -xf -"
+          remote "bash -s -- $GITHUB_SHA" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          cd "$HOME/domains/wifirapidito.com/.wifi-rapidito-private"
+          stage=bcv-$1
+          web=../public_html
+          check() {
+            if ! echo "$2  $1" | sha256sum -c --status; then echo "CHECK version mismatch $1"; exit 1; fi
+          }
+          check wa-service.php bf2fe894c158a3606b4ca4d4ae59744c0a946b8821fdee38088d16e7f2a569dd
+          check "$web/crm_inbox.php" ccad7fe22a58045308ef7574c9f5fca0bcc21eb9cc9aa4c978247b82df66757e
+          check "$web/crm_payment_lib.php" bc8aa8395871e205ff4775d830089f5e28c98740d013cd6a0f981efd711d5496
+          grep -q 'wa-service.php' "$web/rapidito_whatsapp.php"
+          grep -q 'function reserveVerifiedTransfer' "$web/payment_audit_lib.php"
+          grep -Eq "'accion' *=> *1," "$web/proxy_payments.php"
+          php -l "$stage/rapidito_service.php"
+          php -l "$stage/crm_inbox.php"
+          echo 'CHECK validating historical rate from production'
+          php -d display_errors=0 -r '
+            require "../public_html/crm_payment_lib.php";
+            require $argv[1]."/rapidito_service.php";
+            $c=curl_init("https://ve.dolarapi.com/v1/historicos/dolares/oficial");
+            curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14]);
+            $h=json_decode(curl_exec($c),true);
+            if(curl_getinfo($c,CURLINFO_HTTP_CODE)!==200)exit(2);
+            waRate((new DateTimeImmutable("today",new DateTimeZone("America/Caracas")))->format("Y-m-d"),$h);
+          ' "$stage"
+          cp -p wa-service.php "$stage/previous-private"
+          cp -p "$web/crm_inbox.php" "$stage/previous-crm"
+          chmod --reference="$web/crm_inbox.php" "$stage/crm_inbox.php"
+          chmod --reference=wa-service.php "$stage/rapidito_service.php"
+          rollback() {
+            cp -p "$stage/previous-private" "$stage/restore"
+            mv "$stage/restore" wa-service.php
+            cp -p "$stage/previous-crm" "$stage/restore"
+            mv "$stage/restore" "$web/crm_inbox.php"
+            echo 'CHECK rolled back'
+          }
+          trap rollback ERR
+          mv "$stage/crm_inbox.php" "$web/crm_inbox.php"
+          mv "$stage/rapidito_service.php" wa-service.php
+          echo 'CHECK signed read-only portal probe'
+          php -d display_errors=0 -r '
+            $body=json_encode(["ts"=>time(),"nonce"=>bin2hex(random_bytes(20)),"probe"=>true]);
+            $sig=hash_hmac("sha256",$body,trim(file_get_contents("wa-key")));
+            $c=curl_init("https://www.wifirapidito.com/rapidito_whatsapp.php");
+            curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_POSTFIELDS=>$body,CURLOPT_TIMEOUT=>35,
+              CURLOPT_HTTPHEADER=>["Content-Type: application/json","X-Rapidito-Signature: ".$sig]]);
+            $r=json_decode(curl_exec($c),true);
+            if(($r["state"]??"")!=="ready")exit(3);
+          '
+          trap - ERR
+          echo 'CHECK BCV and signed portal ready'
+          REMOTE
