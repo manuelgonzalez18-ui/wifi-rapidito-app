@@ -23,7 +23,7 @@ try {
     define('RAPIDITO_STAFF_CRM',true);
     require_once __DIR__.'/proxy_payments.php';
     require_once __DIR__.'/crm_payment_lib.php';
-    require_once "$private/wa-bank.php";
+    require_once __DIR__.'/banesco_api.php';
     require_once "$private/wa-service.php";
     crmCheck(BANESCO_ENV==='PROD' && rapiditoCrmEnabled() && function_exists('mb_strtolower'),'config');
     if(($input['probe']??false)===true) {
@@ -37,8 +37,9 @@ try {
     fclose($handle);
     foreach(glob("$private/wa-nonce-*") as $n) if(filemtime($n)<time()-600) @unlink($n);
     $credit=static function($f) {
-        return BanescoAPI::checkTransaction($f['reference'],['paymentDate'=>$f['date'],
+        $result=BanescoAPI::checkTransaction($f['reference'],['paymentDate'=>$f['date'],
             'amount'=>(float)$f['amount'],'bankId'=>$f['bank'],'phoneNum'=>$f['phone']]);
+        return waCredit($result);
     };
     $reserve=static function(...$args) use (&$reserved) {
         reserveVerifiedTransfer(...$args);
