@@ -24,6 +24,7 @@ foreach(['ok','zero','wrong','changed','duplicate','partial','mismatch','short',
         if(!$lock||$ref!=='001234'||$method!==16749||$id!=='7'||$amount!=='2500.00')throw new Exception('payload');
         ++$post;return ['success'=>true];
     };
+    if($case==='ok'){$crmFetch=$fetch;$crmData=$data;}
     try{$result=waRegister($data,$fetch,$credit,$reserve,$register,fn($a)=>true);}
     catch(DomainException $e){$result='review';}
     if($post!==(int)($case==='ok')||$result!==($case==='ok'?'registered':'review'))throw new Exception($case);
@@ -49,3 +50,22 @@ foreach(['unique','missing','multiple','incomplete','overlap'] as $mode) {
     if($got!==($mode==='unique'?'12':null))throw new Exception($mode);
 }
 echo "CHECK name guards passed\n";
+$case='ok';
+$fields=$crmData+['chat'=>'https://wifirapidito.crminbox.io/chat/123','invoice'=>'7','service'=>'99'];
+$fields['date']=$day;
+foreach(['ok','invoice','service','reference','missing','duplicate','no_credit'] as $mode){
+    $post=0;$lock=false;$record=null;
+    $input=$fields;
+    if(in_array($mode,['invoice','service','reference']))$input[$mode]='99001234';
+    if($mode==='missing')unset($input['phone']);
+    $creditFn=fn($f)=>['success'=>$mode!=='no_credit','confirmedReference'=>'123001234','date'=>$day,'amount'=>'2500.00'];
+    $lockFn=function($id,$ref,$date,$source)use(&$lock,$mode){
+        if($source!=='crminbox')throw new Exception('channel');
+        crmCheck($mode!=='duplicate','duplicate');
+        $lock=true;
+    };
+    try{$result=crmAutoRegister($input,$crmFetch,$creditFn,$lockFn,$register,function($r)use(&$record){$record=$r;return true;});}
+    catch(DomainException $e){$result='review';}
+    if($post!==(int)($mode==='ok')||($mode==='ok'&&($result!=='registered'||$record['source']!=='crminbox'||$record['crm_chat']!==$fields['chat'])))throw new Exception('crm '.$mode);
+}
+echo "CHECK CRM registration guards passed\n";
