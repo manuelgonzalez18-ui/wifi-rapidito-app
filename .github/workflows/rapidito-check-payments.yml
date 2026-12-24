@@ -81,14 +81,15 @@ jobs:
            $v=$f['articulos'][0]['servicio'];
            info('svc',$v,$keys);
            echo 'CHECK svc kind '.gettype($v).' '.(int)is_numeric($v).' '.(int)($v===$f['cliente']['usuario'])."\n";
-           $cc=getR('clientes/?search='.rawurlencode($f['cliente']['nombre']).'&limit=30');
-           foreach($cc['results'] as $r){
-           if($r['nombre']!==$f['cliente']['nombre'])continue;
-           $sid=$r['id_servicio'];
+           $sid=$v['id_servicio'];
+           $r=getR('clientes/'.$sid.'/');
            $saldo=getR('clientes/'.$sid.'/saldo/');
+           info('detail',$r,$keys);
            info('saldo',$saldo['facturas'][0]??[],$keys);
-           echo "CHECK match ".(int)($v==$sid).' '.(int)($f['cliente']['usuario']===$r['usuario']).' '.(int)isset($saldo['facturas'][0]).' '.(int)($r['telefono']===$f['cliente']['telefono']).' '.(int)($f['saldo']==$f['total']).' '.(int)empty($f['referencia']).' '.(int)empty($f['fecha_pago'])."\n";
-           break;
+           echo "CHECK match ".(int)($f['cliente']['nombre']===$r['nombre']).' '.(int)($f['cliente']['usuario']===$r['usuario']).' '.(int)isset($saldo['facturas'][0]).' '.(int)($r['telefono']===$f['cliente']['telefono']).' '.(int)($f['saldo']==$f['total']).' '.(int)empty($f['referencia']).' '.(int)empty($f['fecha_pago'])."\n";
+           foreach(['search','nombre','telefono'] as $k){
+           $cc=getR('clientes/?'.$k.'='.rawurlencode($k==='telefono'?$r['telefono']:$r['nombre']).'&limit=100');
+           echo "CHECK $k ".(int)in_array($sid,array_column($cc['results'],'id_servicio')).' '.(int)empty($cc['next'])."\n";
            }
            break;
           }
