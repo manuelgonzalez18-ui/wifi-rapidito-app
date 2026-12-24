@@ -15,43 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Configure SSH for the existing Rapidito VPS
-        shell: bash
-        env:
-          VPS_HOST: ${{ secrets.BOT_VPS_HOST }}
-          VPS_SSH_KEY_B64: ${{ secrets.BOT_VPS_SSH_KEY_B64 }}
-          VPS_PORT_RAW: ${{ secrets.BOT_VPS_PORT }}
-        run: |
-          set -euo pipefail
-          test -n "$VPS_HOST"
-          test -n "$VPS_SSH_KEY_B64"
-          VPS_PORT="$(printf '%s' "$VPS_PORT_RAW" | tr -d '[:space:]')"
-          if ! [[ "$VPS_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$VPS_PORT" -lt 1 ] || [ "$VPS_PORT" -gt 65535 ]; then VPS_PORT=22; fi
-          mkdir -p ~/.ssh
-          printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 --decode > ~/.ssh/rapidito_vps
-          chmod 600 ~/.ssh/rapidito_vps
-          ssh-keygen -y -f ~/.ssh/rapidito_vps >/dev/null
-          ssh-keyscan -T 10 -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          echo "RAPIDITO_HOST=$VPS_HOST" >> "$GITHUB_ENV"
-          echo "RAPIDITO_PORT=$VPS_PORT" >> "$GITHUB_ENV"
-
-      - name: Check signature configuration
+      - name: Verify signing readiness
         env:
           SIGNING_READY: ${{ secrets.META_APP_SECRET != '' }}
         run: echo CHECK signing_ready "$SIGNING_READY"
-      - name: Inspect server and WhatsApp health without modifying anything
-        shell: bash
-        run: |
-          set -euo pipefail
-          ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST" 'bash -s' <<'REMOTE'
-          set -eu
-          target="$(docker ps --filter publish=5000 --format '{{.Names}}' | head -n 1)"
-          test -n "$target"
-          if [ "$target" = bot_backend ]; then echo CHECK primary; else echo CHECK fallback; fi
-          if getent hosts graph.facebook.com >/dev/null; then echo CHECK host_dns_ok; fi
-          docker inspect -f 'CHECK compose {{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$target"
-          dir="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$target")"
-          if [ -n "$dir" ] && [ -f "$dir/.env" ] && grep -Eq '^META_APP_SECRET=[0-9a-fA-F]{32}$' "$dir/.env"; then echo CHECK configured_in_project; fi
-          docker exec "$target" sh -c 'echo CHECK base; grep ^ID= /etc/os-release | sed "s/^/CHECK /"; id -u | sed "s/^/CHECK uid /"'
-          docker ps --format '{{.Names}} {{.Ports}}' | grep -E ':443->|:80->' | cut -d' ' -f1 | sed 's/^/CHECK web /' || true
-          REMOTE
