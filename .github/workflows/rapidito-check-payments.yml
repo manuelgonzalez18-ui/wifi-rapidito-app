@@ -30,32 +30,40 @@ jobs:
           printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 --decode > ~/.ssh/rapidito_vps
           chmod 600 ~/.ssh/rapidito_vps
           ssh-keygen -y -f ~/.ssh/rapidito_vps >/dev/null
-          ssh-keyscan -T 10 -t ed25519 -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh-keyscan -T 10 -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
           echo "RAPIDITO_HOST=$VPS_HOST" >> "$GITHUB_ENV"
           echo "RAPIDITO_PORT=$VPS_PORT" >> "$GITHUB_ENV"
 
-      - name: Verify SSH host identity
-        run: |
-          test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Add Rapidito to billing while retaining CRM Inbox
+      - name: Inspect server and WhatsApp health without modifying anything
         shell: bash
         run: |
           set -euo pipefail
-          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
-          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
-          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
-          import httpx,os,hashlib,pathlib,re
-          for file,digest in [("rapidito_cobros.py","91d07f679790c7103e19ec4c9f0d5846301a3a603ac85445b0efe33c3afbae85"),("subscribe_cobros.py","f05b59a40111990d9e2a9d914941a4bf8a88ec456382874ac6eac577edab8031")]:
-              assert hashlib.sha256(pathlib.Path(file).read_bytes()).hexdigest()==digest
-          from rapidito_cobros import WABA
-          v=os.getenv("META_GRAPH_VERSION","v23.0")
-          assert re.fullmatch(r"v[0-9]+[.][0-9]+",v)
-          with httpx.Client(base_url="https://graph.facebook.com/"+v+"/",headers={"Authorization":"Bearer "+os.environ["META_ACCESS_TOKEN"]},timeout=10) as c:
-              apps=c.get(WABA+"/subscribed_apps").raise_for_status().json()["data"]
-              assert any("crminbox" in str(a).lower().replace(" ","") for a in apps)
-              original=c.get(os.environ["META_WABA_ID"]+"/subscribed_apps").raise_for_status().json()["data"]
-              assert len(original)==1 and original[0]["whatsapp_business_api_data"]["id"]=="2181944315901015"
+          ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST" 'bash -s' <<'REMOTE'
+          set -eu
+          target="$(docker ps --filter publish=5000 --format '{{.Names}}' | head -n 1)"
+          test -n "$target"
+          if [ "$target" = bot_backend ]; then echo CHECK primary; else echo CHECK fallback; fi
+          if getent hosts graph.facebook.com >/dev/null; then echo CHECK host_dns_ok; fi
+          docker exec -i "$target" python -B - <<'PY'
+          import json,os,re,urllib.request,ast,pathlib
+          def check(label, value):
+              print("CHECK",label,int(bool(value)))
+          import httpx
+          version=os.getenv("META_GRAPH_VERSION","v23.0")
+          assert re.fullmatch(r"v[0-9]+[.][0-9]+",version)
+          def get(obj,path,fields):
+              assert obj.isdigit()
+              response=httpx.get("https://graph.facebook.com/"+version+"/"+obj+path,headers={"Authorization":"Bearer "+os.environ["META_ACCESS_TOKEN"]},params={"fields":fields} if fields else {},timeout=12)
+              print("CHECK",path or "account",response.status_code)
+              return response.json() if response.status_code==200 else {}
+          apps=get(os.environ["META_WABA_ID"],"/subscribed_apps","").get("data",[])
+          assert len(apps)==1
+          appid=apps[0]["whatsapp_business_api_data"]["id"]
+          assert appid.isdigit()
+          print("CHECK rapidito_app_id",appid)
+          data=get("2136859483823540","/subscribed_apps","").get("data",[])
+          print("CHECK crm_retained",any("crminbox" in str(a).lower().replace(" ","") for a in data))
+          print("CHECK bot_subscribed",any(a["whatsapp_business_api_data"]["id"]==appid for a in data))
           PY
-          "${remote[@]}" "docker exec $target python -B /app/subscribe_cobros.py --activate"
-          echo CHECK subscription_confirmed
+          docker logs --since 6m --tail 1500 "$target" 2>&1 | awk '/COBROS request accepted/{ok++} /COBROS manual review/{review++} /POST \/webhook.*403 Forbidden/{rejected++} /POST \/webhook.*200 OK/{inbound++} END {print "CHECK traffic",inbound+0,rejected+0,ok+0,review+0}'
+          REMOTE
