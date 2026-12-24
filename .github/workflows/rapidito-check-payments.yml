@@ -34,16 +34,29 @@ jobs:
           echo "RAPIDITO_HOST=$VPS_HOST" >> "$GITHUB_ENV"
           echo "RAPIDITO_PORT=$VPS_PORT" >> "$GITHUB_ENV"
 
-      - name: Check VPS and prepare document readers
+      - name: Verify SSH host identity
+        run: |
+          test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
+      - name: Install authorized signature key privately on Rapidito
+        shell: bash
+        env:
+          SIGNING: ${{ secrets.META_APP_SECRET }}
         run: |
           set -euo pipefail
-          echo CHECK hostkey "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)"
-          ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST" 'bash -s' <<'REMOTE'
-          set -eu
-          target="$(docker ps --filter publish=5000 --format '{{.Names}}' | head -n 1)"
-          test -n "$target"
-          if [ "$target" = bot_backend ]; then echo CHECK primary; else echo CHECK fallback; fi
-          if getent hosts graph.facebook.com >/dev/null; then echo CHECK host_dns_ok; fi
-          docker exec "$target" python -c 'import os,pathlib;print("CHECK paths",os.getcwd(),pathlib.Path("/app/bot_presentation.py").is_file(),os.getuid())'
-          docker exec "$target" sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends tesseract-ocr tesseract-ocr-eng poppler-utils util-linux >/dev/null; for i in setpriv prlimit tesseract pdftotext; do command -v "$i" | sed "s/^/CHECK /"; done'
-          REMOTE
+          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
+          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
+          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
+          [[ "$SIGNING" =~ ^[a-fA-F0-9]{32}$ ]]
+          printf '%s' "$SIGNING" | "${remote[@]}" "docker exec -i $target python -B -c '
+          import os,sys,pathlib,stat
+          d=pathlib.Path(\"/var/lib/rapidito-cobros\")
+          d.mkdir(mode=0o700,exist_ok=True)
+          assert not d.is_symlink() and d.stat().st_uid==0 and stat.S_IMODE(d.stat().st_mode)==0o700
+          p=d/\"app-secret\"
+          key=sys.stdin.buffer.read()
+          assert len(key)==32
+          if not p.exists():
+              with os.fdopen(os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o400),\"wb\") as f: f.write(key)
+          assert not p.is_symlink() and p.read_bytes()==key and stat.S_IMODE(p.stat().st_mode)==0o400
+          print(\"CHECK installed_private\")
+          '"
