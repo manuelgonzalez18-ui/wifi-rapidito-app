@@ -44,7 +44,7 @@ jobs:
           umask 077
           cd "$HOME/domains/wifirapidito.com/public_html"
           test -r banesco_api.php
-          grep -q RAPIDITO_STAFF_CRM banesco_api.php || exit 43
+          grep -q 'function checkTransaction' banesco_api.php || exit 43
           php -r 'exit(function_exists("openssl_verify")?0:44);'
           test ! -e rapidito_revision_unica.php
           tmp=$(mktemp ../.wifi-rapidito-private/consulta.XXXXXXXX)
@@ -99,7 +99,12 @@ jobs:
             if($bank!=='')$opt['bankId']=$bank;
             $r=BanescoAPI::checkTransaction($suffix,$opt);
             if(($r['success']??false)===true){
-             $found=trim($r['confirmedReference']??'');
+             $tx=$r['data']['transactionDetail']??[];
+             $credits=array_values(array_filter(is_array($tx)&&array_is_list($tx)?$tx:[$tx],static fn($t)=>is_array($t)&&strtoupper($t['trnType']??'')==='CR'));
+             if(count($credits)!==1){$out[]=['ambiguous',$audit,$phone!=='',$bank!=='',$date];continue;}
+             $cr=$credits[0];
+             $found=trim($cr['referenceNumber']??'');
+             $r=['amount'=>$cr['amount']??null,'date'=>$cr['trnDate']??''];
              $state=!preg_match('/^\d{6,32}$/D',$found)||!str_ends_with($found,$suffix)?'reference':
               (substr($r['date']??'',0,10)!==$date?'date':
                (!is_numeric($r['amount']??null)||number_format($r['amount'],2,'.','')!==$amount?'amount':
