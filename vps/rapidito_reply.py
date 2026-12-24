@@ -1,0 +1,118 @@
+"""Process signed billing replies. Only a validated portal request may register payment."""
+import asyncio
+from datetime import datetime
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+import unicodedata
+
+import httpx
+
+URL = "https://www.wifirapidito.com/rapidito_whatsapp.php"
+FIELDS = ("holder","date","bank","phone","amount","reference")
+LABELS = ("nombre|titular","fecha","banco","telefono|numero de telefono|celular","monto|importe","referencia|numero de referencia|ref")
+BANKS = {
+    "venezuela":"0102","bdv":"0102","mercantil":"0105","provincial":"0108",
+    "bbva":"0108","banesco":"0134","bancamiga":"0172","banplus":"0174",
+    "bicentenario":"0175","bnc":"0191","exterior":"0115","bancaribe":"0114",
+    "tesoro":"0163","plaza":"0138","sofitasa":"0137","activo":"0171",
+    "caroni":"0128","bfc":"0151","banfanb":"0177","delsur":"0157",
+}
+def fold(s):
+    return ''.join(c for c in unicodedata.normalize('NFD',s.lower()) if not unicodedata.combining(c))
+
+def parse(body):
+    if not isinstance(body,str) or len(body)>1500:
+        return {}
+    lines = [s.strip(' \t•-') for s in re.split(r'[\n;]+',body.replace('*','')) if s.strip()]
+    out = {}
+    for n,line in enumerate(lines):
+        key,sep,val = line.partition(':')
+        if sep:
+            hits=[k for k,r in zip(FIELDS,LABELS) if re.match('(?:'+r+r')\b',fold(key.strip()))]
+            if len(hits)!=1:
+                return {}
+            field=hits[0]
+        elif len(lines)==6:
+            field,val=FIELDS[n],line
+        else:
+            return {}
+        if field in out:
+            return {}
+        val=val.strip()
+        if field=='holder':
+            if not re.fullmatch(r"[^\W\d_]+(?:[ '\-]+[^\W\d_]+)+",val): return {}
+        elif field=='date':
+            try:
+                dt=datetime.strptime(val,'%Y-%m-%d' if re.match(r'^\d{4}-',val) else '%d/%m/%Y' if '/' in val else '%d-%m-%Y')
+            except ValueError:
+                return {}
+            val=dt.date().isoformat()
+        elif field=='phone':
+            val=re.sub(r'[\s()+-]','',val)
+            if not re.fullmatch(r'(58|0)?4\d{9}',val): return {}
+            val='58'+val[-10:]
+        elif field=='bank':
+            label=re.sub(r'^banco (?:del? )?','',fold(val))
+            val=BANKS.get(label,label)
+            if not re.fullmatch('0[0-9]{3}',val): return {}
+        elif field=='amount':
+            val=re.sub(r'^(bs\.?|ves)\s*|\s*(bs\.?|ves)$','',val.lower()).strip()
+            if not re.fullmatch(r'[0-9]{1,10}\.[0-9]{2}',val) or val.replace('.','').strip('0')=='': return {}
+        elif not re.fullmatch(r'[0-9]{6,24}',val): return {}
+        else: val=val[-6:]
+        out[field]=val
+    return out
+
+def collect(db,key,fields,now,stamp):
+    with sqlite3.connect(db,timeout=5) as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("CREATE TABLE IF NOT EXISTS replies(k TEXT PRIMARY KEY, started INTEGER, data TEXT, state TEXT)")
+        c.execute("DELETE FROM replies WHERE started<=?",(now-86400,))
+        if not c.execute("SELECT 1 FROM sqlite_master WHERE name='claims'").fetchone(): return
+        row=c.execute("SELECT ts FROM claims WHERE id=?",('from:'+key,)).fetchone()
+        if not row or not now-86400<row[0]<=stamp: return
+        saved=c.execute("SELECT data,state FROM replies WHERE k=? AND started=?",(key,row[0])).fetchone()
+        if saved and saved[1]!='partial': return
+        data=json.loads(saved[0]) if saved else {}
+        if any(k in data and data[k]!=v for k,v in fields.items()):
+            if len(fields)!=6: return
+            data={}
+        data.update(fields)
+        ready=set(data)==set(FIELDS)
+        c.execute("INSERT OR REPLACE INTO replies VALUES(?,?,?,?)",(key,row[0],'' if ready else json.dumps(data),'checking' if ready else 'partial'))
+        if ready: return data
+
+async def portal(payload,secret):
+    raw=json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode()
+    mac=hmac.digest(secret,raw,'sha256').hex()
+    async with httpx.AsyncClient(timeout=100,follow_redirects=False) as client:
+        r=await client.post(URL,content=raw,headers={'Content-Type':'application/json','X-Rapidito-Signature':mac})
+        r.raise_for_status()
+        return r.json()['state']
+
+async def handle(b,msg):
+    now=int(time.time())
+    sender=msg.get('from','')
+    stamp=int(msg.get('timestamp',0))
+    if not re.fullmatch(r'58[4]\d{9}',sender) or not -60<=now-stamp<3600: return
+    fields=parse(msg.get('text',{}).get('body',''))
+    if not fields: return
+    key=hmac.digest(b.secret,sender.encode(),'sha256').hex()
+    data=await asyncio.to_thread(collect,b.db,key,fields,now,stamp)
+    if not data: return
+    state='review'
+    try:
+        secret=(Path(b.db).parent/'portal-key').read_bytes().strip()
+        if len(secret)!=64: raise ValueError()
+        result=await portal(dict(data,sender=sender,ts=now,nonce=os.urandom(20).hex()),secret)
+        if result in ('registered','submitted','review','reserved'): state=result
+    finally:
+        with sqlite3.connect(b.db) as c:
+            c.execute("UPDATE replies SET state=? WHERE k=? AND state='checking'",(state,key))
+        print("COBROS validation",state,flush=True)
