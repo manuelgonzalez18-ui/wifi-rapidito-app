@@ -1,0 +1,90 @@
+import unittest, asyncio, tempfile, io
+from PIL import Image, ImageDraw, ImageFont
+from vps.rapidito_cobros import *
+
+sample="Pago Movil exitoso\nReferencia 12345678\nMonto Bs 1500,00"
+class Test(unittest.IsolatedAsyncioTestCase):
+    def test_subscription(self):
+        from vps.subscribe_cobros import run
+        apps={"primary":["assistant"],WABA:["crm"]}
+        def handle(req):
+            account,route=req.url.path.strip("/").split("/")
+            if route=="phone_numbers":
+                return httpx.Response(200,json={"data":[dict(id=PHONE,display_phone_number="+58 424-2189621")]})
+            if req.method=="POST":
+                self.assertEqual(account,WABA)
+                apps[account].append("assistant")
+                return httpx.Response(200,json={"success":True})
+            return httpx.Response(200,json={"data":[{"whatsapp_business_api_data":{"id":a}} for a in apps[account]]})
+        with httpx.Client(transport=httpx.MockTransport(handle),base_url="https://example.invalid") as client:
+            run(client,"primary")
+            self.assertEqual(apps[WABA],["crm"])
+            run(client,"primary",True)
+            run(client,"primary",True)
+            self.assertEqual(apps[WABA],["crm","assistant"])
+    def test_receipt(self):
+        self.assertTrue(receipt(sample))
+        for fail in ["pendiente","rechazado","reversado","error","no se realizo"]:
+            self.assertFalse(receipt(sample+" "+fail))
+        self.assertFalse(receipt("Pago movil Monto Bs 1500"))
+        self.assertFalse(receipt("Referencia 12345678 Monto Bs 150"))
+        self.assertFalse(read_media(b"fake","application/pdf"))
+        from reportlab.pdfgen import canvas
+        f=io.BytesIO()
+        pdf=canvas.Canvas(f)
+        for i,line in enumerate(sample.splitlines()):
+            pdf.drawString(20,720-25*i,line)
+        pdf.save()
+        self.assertTrue(receipt(read_media(f.getvalue(),"application/pdf")))
+    async def test_send(self):
+        img=Image.new("RGB",(900,320),"white")
+        ImageDraw.Draw(img).multiline_text((25,20),sample,font=ImageFont.truetype("DejaVuSans.ttf",48),fill="black",spacing=20)
+        f=io.BytesIO()
+        img.save(f,format="PNG")
+        blob=f.getvalue()
+        sent=[]
+        def handle(req):
+            if req.method=="POST":
+                self.assertEqual(req.url.path,"/v23.0/"+PHONE+"/messages")
+                sent.append(json.loads(req.content))
+                return httpx.Response(200,json={})
+            if req.url.host=="graph.facebook.com":
+                return httpx.Response(200,json=dict(url="https://lookaside.fbsbx.com/media",mime_type="image/png",sha256=hashlib.sha256(blob).hexdigest()))
+            return httpx.Response(200,content=blob)
+        with tempfile.TemporaryDirectory() as d:
+            b=Billing(b'test','test','v23.0',d+'/db')
+            m={"type":"image","from":"580000000000","timestamp":str(int(time.time())),"id":"fake","image":{"id":"123"}}
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as c:
+                await asyncio.gather(b.process(m,c),b.process(m,c))
+                await b.process(dict(m,id="fake2"),c)
+        self.assertEqual(len(sent),1)
+        self.assertEqual(sent[0]["text"]["body"],REQUEST)
+    async def test_route(self):
+        q,regular,status=[],[],[]
+        b=Billing(b'test','test','v23.0',':memory:')
+        b.submit=q.append
+        async def app(scope,receive,send):
+            regular.extend(json.loads((await receive())["body"])["entry"])
+        wrapper=route(app,b,'primary','merchant')
+        def entry(w,p):
+            return {"id":w,"changes":[{"field":"messages","value":{"metadata":{"phone_number_id":p},"messages":[{"type":"image"},{"type":"text"}]}}]}
+        x,y=entry(WABA,PHONE),entry("merchant","primary")
+        async def request(entries,secret=b'test'):
+            data=json.dumps({"object":"whatsapp_business_account","entry":entries}).encode()
+            async def receive():return {"type":"http.request","body":data}
+            async def send(event):
+                if 'status' in event: status.append(event["status"])
+            await wrapper(dict(type='http',method='POST',path='/webhook',headers=[(b'x-hub-signature-256',b'sha256='+hmac.new(secret,data,'sha256').hexdigest().encode())]),receive,send)
+        await request([x],b'bad')
+        self.assertEqual(status,[403])
+        await request([entry(WABA,"wrong"),entry("merchant",PHONE)])
+        self.assertFalse(q or regular)
+        await request([x,y])
+        self.assertEqual(q,[{"type":"image"}])
+        self.assertEqual(regular,[y])
+        await request([y])
+        self.assertEqual(regular,[y,y])
+        await request([x])
+        self.assertEqual(len(q),2)
+        self.assertEqual(len(regular),2)
+if __name__=='__main__':unittest.main()
