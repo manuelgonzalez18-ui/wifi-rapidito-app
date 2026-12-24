@@ -1,0 +1,76 @@
+name: Rapidito - comprobar canal y pagos
+
+on:
+  push:
+    branches: [diagnostico/rapidito-pagos-meta]
+    paths:
+      - '.github/workflows/rapidito-check-payments.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Configure SSH for the existing Rapidito VPS
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.BOT_VPS_HOST }}
+          VPS_SSH_KEY_B64: ${{ secrets.BOT_VPS_SSH_KEY_B64 }}
+          VPS_PORT_RAW: ${{ secrets.BOT_VPS_PORT }}
+        run: |
+          set -euo pipefail
+          test -n "$VPS_HOST"
+          test -n "$VPS_SSH_KEY_B64"
+          VPS_PORT="$(printf '%s' "$VPS_PORT_RAW" | tr -d '[:space:]')"
+          if ! [[ "$VPS_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$VPS_PORT" -lt 1 ] || [ "$VPS_PORT" -gt 65535 ]; then VPS_PORT=22; fi
+          mkdir -p ~/.ssh
+          printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 --decode > ~/.ssh/rapidito_vps
+          chmod 600 ~/.ssh/rapidito_vps
+          ssh-keygen -y -f ~/.ssh/rapidito_vps >/dev/null
+          ssh-keyscan -T 10 -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          echo "RAPIDITO_HOST=$VPS_HOST" >> "$GITHUB_ENV"
+          echo "RAPIDITO_PORT=$VPS_PORT" >> "$GITHUB_ENV"
+
+      - name: Inspect server and WhatsApp health without modifying anything
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST" 'bash -s' <<'REMOTE'
+          set -eu
+          docker exec -i bot_backend python -B - <<'PY'
+          import json,os,re,urllib.request,ast,pathlib
+          def check(label, value):
+              print("CHECK",label,int(bool(value)))
+          for name in ("bot_logic","bot_entry","bot_presentation"):
+              file=pathlib.Path("/app",name+".py")
+              if not file.is_file():
+                  check(name,False)
+                  continue
+              source=file.read_text()
+              tree=ast.parse(source)
+              funcs=[f for f in ast.walk(tree) if isinstance(f,(ast.FunctionDef,ast.AsyncFunctionDef))]
+              check(name+".payment_flow", any(f.name=="handle_payment_flow" for f in funcs))
+              for marker in ("handle_payment_flow","proxy_payments.php","banesco","registrar-pago","image","document","referencia","monto","phone_number_id","crminbox","comprobante","reportar un pago"):
+                  check(name+"."+marker,marker in source.lower())
+          phone=os.environ.get("META_PHONE_NUMBER_ID","")
+          token=os.environ.get("META_ACCESS_TOKEN","")
+          version=os.environ.get("META_GRAPH_VERSION","v23.0")
+          if phone.isdigit() and token and re.fullmatch(r"v[0-9]+[.][0-9]+",version):
+              try:
+                  req=urllib.request.Request("https://graph.facebook.com/"+version+"/"+phone+"?fields=display_phone_number",headers={"Authorization":"Bearer "+token})
+                  with urllib.request.urlopen(req,timeout=10) as resp:
+                      digits=re.sub(r"[^0-9]","",json.load(resp)["display_phone_number"])
+                  check("meta_ok",True)
+                  check("rapidito_number",digits.endswith("4242170398"))
+                  check("payments_number",digits.endswith("4242189621"))
+                  check("support_number",digits.endswith("4242268245"))
+              except Exception:
+                  check("meta_ok",False)
+          else:
+              check("meta_config",False)
+          PY
+          REMOTE
