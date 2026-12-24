@@ -200,3 +200,39 @@ class Replies(unittest.IsolatedAsyncioTestCase):
                 await b.process(msg,client)
             post.assert_awaited_once()
             self.assertIn('No pude identificar',post.await_args.kwargs['json']['text']['body'])
+
+    async def test_shared_channel_capture(self):
+        for mode in ('caption','parts'):
+            with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.portal',new_callable=AsyncMock,return_value='registered') as bank, patch('vps.rapidito_reply.send_notice',new_callable=AsyncMock) as notice, patch('vps.rapidito_cobros.read_media',return_value='Pago Movil exitoso Referencia 12345678 Monto Bs 1500,00'):
+                b=Billing(b'key','fake','v23.0',d+'/db')
+                Path(d+'/portal-key').write_bytes(b'a'*64)
+                now=int(time.time())
+                blob=b'fake'
+                async def route(req):
+                    if req.method=='POST': return httpx.Response(200,json={})
+                    if req.url.host=='graph.facebook.com':
+                        return httpx.Response(200,json=dict(url='https://lookaside.fbsbx.com/media',mime_type='image/png',sha256=hashlib.sha256(blob).hexdigest()))
+                    return httpx.Response(200,content=blob)
+                msg={'type':'image','image':{'id':'123','caption':BODY if mode=='caption' else ''},'from':'584140000000','timestamp':str(now-10),'id':'image'}
+                async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as c:
+                    await b.process(msg,c)
+                    if mode=='parts':
+                        for i,part in enumerate(['Titular: Cliente Prueba','01/01/2026','Banco de Venezuela','04120000000','1234.50','123456']):
+                            bank.assert_not_awaited()
+                            await b.process(dict(msg,type='text',timestamp=str(now-9+i),id=str(i),text={'body':part}),None)
+                    await b.process(msg,c)
+                bank.assert_awaited_once()
+                self.assertEqual(bank.await_args.args[0]['reference'],'123456')
+                self.assertEqual(notice.await_args.args[-1],RESULTS['registered'])
+
+    async def test_sender_order(self):
+        calls=[]
+        async def work(msg):
+            if msg['id']==1: await asyncio.sleep(.02)
+            calls.append(msg['id'])
+        b=Billing(b'key','fake','v23.0',':memory:')
+        b.worker=work
+        for i in [1,2,3]: b.submit({'from':'test','id':i})
+        await asyncio.gather(*b.tasks)
+        self.assertEqual(calls,[1,2,3])
+        self.assertFalse(b.pending)
