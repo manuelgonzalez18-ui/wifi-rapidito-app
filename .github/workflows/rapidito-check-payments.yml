@@ -37,20 +37,53 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Check WispHub read access without exposing customer data
+      - name: Install promise requests on billing line
         run: |
           set -euo pipefail
           remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
           target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
-          import os,httpx
-          k=os.getenv('WISPHUB_API_KEY')
-          print('CHECK configured',bool(k))
-          if k:
-              r=httpx.get('https://api.wisphub.app/api/clientes/?limit=1',headers={'Authorization':'Api-Key '+k})
-              print('CHECK clients',r.status_code)
-              if r.status_code==200:
-                  c=r.json()['results'][0]
-                  print('CHECK fields',sorted(set(c)&{'telefono','movil','celular','nombre','usuario','id_servicio'}))
+          curl -fsSL "https://raw.githubusercontent.com/manuelgonzalez18-ui/wifi-rapidito-app/afbfdff97390b7f903e6e7ac158eb7a96ad0bfd0/vps/rapidito_reply.py" -o reply.py
+          echo '6c646364b45798a37d9b8e24c6b2edc3f8cc9485d4c220e98ce9199afa8868a1  reply.py' | sha256sum -c -
+          "${remote[@]}" "docker exec -i $target sh -c 'cat > /app/rapidito_reply.stage'" < reply.py
+          "${remote[@]}" "bash -se -- $target" <<'REMOTE'
+          target="$1"
+          set -eo pipefail
+          docker exec -i "$target" python -B - <<'PY'
+          import hashlib,pathlib,datetime,shutil,os
+          p=pathlib.Path('/app/rapidito_reply.py')
+          q=p.with_suffix('.stage')
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='b7174f9ef6d390ab3eee73d8ee40c9f5a6e6ed8d01845981aafbe346a0bf1e6e'
+          assert hashlib.sha256(q.read_bytes()).hexdigest()=='6c646364b45798a37d9b8e24c6b2edc3f8cc9485d4c220e98ce9199afa8868a1'
+          mod={}
+          exec(compile(q.read_bytes(),str(q),'exec'),mod)
+          assert mod['parse']('Cliente Prueba\n24 de diciembre\nBanco Venezuela\n04120000000\n1234.50\nReferencia\n7000123',datetime.date(2026,12,24))['reference']=='000123'
+          assert mod['needs_support']('quiero cambiar la clave') and mod['needs_support']('no tengo internet') and not mod['needs_support']('falla el pago')
+          assert 'https://wa.me/584242268245' in mod['SUPPORT']
+          assert mod['wants_validation']('quiero validar un pago') and 'comprobante' in mod['PAYMENT_GUIDE']
+          assert mod['wants_promise']('Quiero una promesa de pago')
+          assert mod['promise_limit'](datetime.date(2026,12,31))==datetime.date(2027,1,5)
+          assert os.getenv('WISPHUB_API_KEY')
+          assert mod['httpx'].get(mod['PROMISE_URL']+'?health=1',timeout=10).json()['status']=='ready'
+          print('CHECK promise_ready')
+          shutil.copy2(p,p.with_suffix('.before-promise'))
+          os.replace(q,p)
+          print('CHECK parser_installed')
           PY
+          docker restart "$target" >/dev/null
+          for i in {1..15}; do
+           if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
+          import rapidito_reply,httpx,hmac,pathlib
+          data=b'{"object":"whatsapp_business_account","entry":[]}'
+          sig='sha256='+hmac.digest(pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes().strip(),data,'sha256').hex()
+          r=httpx.post('https://webhook.wifirapidito.com/webhook',content=data,headers={'Content-Type':'application/json','X-Hub-Signature-256':sig},timeout=6)
+          assert r.status_code==200 and r.headers.get('x-rapidito-routing')=='billing-v1'
+          print("CHECK healthy")
+          PY
+           then exit 0; fi
+           sleep 3
+          done
+          docker exec "$target" mv /app/rapidito_reply.before-promise /app/rapidito_reply.py
+          docker restart "$target" >/dev/null
+          exit 1
+          REMOTE
