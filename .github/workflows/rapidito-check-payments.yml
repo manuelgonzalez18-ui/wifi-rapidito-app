@@ -54,3 +54,37 @@ jobs:
               for s in ('partial','checking','review','registered','reserved','submitted'):
                   print("CHECK",s,rows==[(s,)])
           PY
+          "${remote[@]}" "docker logs --since 2026-12-24T14:20:00Z --until 2026-12-24T14:23:00Z $target 2>&1" | awk '/COBROS validation/{v=1} /rapidito_whatsapp.php/{p=1} /POST .webhook.*200 OK/{w=1} END{print "CHECK webhook,portal,validation",w+0,p+0,v+0}'
+      - name: Verify portal deployment host
+        env:
+          HOST: ${{ secrets.HOSTINGER_HOST }}
+          ACCOUNT: ${{ secrets.HOSTINGER_USER }}
+          KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$KEY"
+          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
+          ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
+          fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
+          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
+          portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
+          "${portal[@]}" bash -se <<'ENDPHP'
+          cd ~/domains/wifirapidito.com/public_html
+          php -d display_errors=0 <<'PHP' 2>/dev/null
+          <?php
+          $dir='../.wifi-rapidito-private/';
+          foreach(['payment-audit.jsonl','transfer-claims.jsonl'] as $file){
+              $found=false;
+              if(file_exists($dir.$file)){
+                  $fp=fopen($dir.$file,'r');
+                  if(!$fp)exit(1);
+                  while(($line=fgets($fp))!==false){
+                      $row=json_decode($line,true);
+                      if(($row['source']??'')==='whatsapp_bot' && strtotime($row['created_at'])>=strtotime('2026-12-24T14:20:00Z') && strtotime($row['created_at'])<strtotime('2026-12-24T14:24:00Z')) $found=true;
+                  }
+              }
+              echo "CHECK $file ".(int)$found."\n";
+          }
+          PHP
+          ENDPHP
