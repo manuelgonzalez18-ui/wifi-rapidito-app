@@ -49,23 +49,35 @@ jobs:
           printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/portal
           ssh-keyscan -T 10 -p 65002 -t ed25519 -H "$HOST" > ~/.ssh/portal_hosts 2>/dev/null
           fingerprint=$(ssh-keygen -lf ~/.ssh/portal_hosts | cut -d' ' -f2)
-          echo "CHECK $fingerprint"
+          test "$fingerprint" = 'SHA256:+rRMtVcwWJqM+U+okQil0uXlYmgCVroF6xp2BNE00uc'
           portal=(ssh -o UserKnownHostsFile=~/.ssh/portal_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/portal -p 65002 "$ACCOUNT@$HOST")
           "${portal[@]}" bash -se <<'ENDPHP'
           cd ~/domains/wifirapidito.com/public_html
-          php -r 'echo "CHECK PHP ",PHP_VERSION," ",(int)extension_loaded("sodium")," ",(int)extension_loaded("curl"),"\n";'
-          for f in banesco_api.php payment_audit_lib.php proxy_payments.php crm_payment_lib.php validated_payments.php; do
-            test -f "$f" && echo "CHECK $f $(sha256sum "$f" | cut -d' ' -f1)" || echo "CHECK missing $f"
-          done
+          php -d display_errors=0 <<'PHP' 2>/dev/null
+          <?php
+          require 'config_wisphub.php';
+          require 'banesco_api.php';
+          function getR($path) {
+           $ch=curl_init(str_starts_with($path,'https:')?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
+           curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,CURLOPT_HTTPHEADER=>str_starts_with($path,'https:')?[]:['Authorization: Api-Key '.WISPHUB_TOKEN,'Accept: application/json']]);
+           $r=json_decode(curl_exec($ch),true);
+           if(curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($r)) throw new RuntimeException('query failed');
+           return $r;
+          }
+          function info($tag,$row,$keys){echo "CHECK $tag ".implode(',',array_intersect(explode(' ',$keys),array_keys((array)$row)))."\n";}
+          echo "CHECK bank ".(int)(BANESCO_ENV==='PROD').' '.(int)str_contains(file_get_contents('banesco_api.php'),'confirmedReference').' '.(int)str_contains(file_get_contents('banesco_api.php'),'RAPIDITO_STAFF_CRM')."\n";
+          try{$t=getR('https://ve.dolarapi.com/v1/dolares/oficial');info('rate',$t,'promedio fechaActualizacion');echo "CHECK current ".(int)(substr($t['fechaActualizacion'],0,10)===gmdate('Y-m-d'))."\n";}catch(Throwable $e){echo "CHECK rate unavailable\n";}
+          $c=getR('clientes/?limit=10');
+          info('clients',$c,'count results next');
+          $keys='nombre telefono celular telefono_adicional usuario id_cliente id_servicio estado servicio id_factura id saldo total cliente fecha_pago forma_pago referencia total_cobrado articulos pagos usuario_portal';
+          info('client',$c['results'][0],$keys);
+          foreach($c['results'] as $r){
+           $saldo=getR('clientes/'.$r['id_servicio'].'/saldo/');
+           if(empty($saldo['facturas']))continue;
+           $i=$saldo['facturas'][0];info('saldo',$i,$keys);
+           $f=getR('facturas/'.($i['id_factura']??$i['id']).'/');
+           info('invoice',$f,$keys);info('nested',$f['cliente']??[],$keys);info('item',$f['articulos'][0]??[],$keys);
+           echo "CHECK holder ".(int)(($f['cliente']['nombre']??'')===$r['nombre']).' '.(int)(($f['cliente']['usuario']??'')===$r['usuario']).' '.(int)(($f['cliente']['id_servicio']??'')==$r['id_servicio'])."\n"; break;
+          }
+          PHP
           ENDPHP
-      - name: Check receipt activity without customer data
-        shell: bash
-        run: |
-          set -euo pipefail
-          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
-          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
-          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          "${remote[@]}" "bash -se -- $target" <<'REMOTE'
-          target="$1"
-          docker exec "$target" python -c "import importlib.util; print('CHECK crypto',bool(importlib.util.find_spec('cryptography')))"
-          REMOTE
