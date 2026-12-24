@@ -33,18 +33,27 @@ jobs:
           cd ~/domains/wifirapidito.com/public_html
           php -d display_errors=0 <<'PHP' 2>/dev/null
           <?php
-          $dir='../.wifi-rapidito-private/';
-          foreach(['payment-audit.jsonl','transfer-claims.jsonl'] as $file){
-              $found=false;
-              if(file_exists($dir.$file)){
-                  $fp=fopen($dir.$file,'r');
-                  if(!$fp)exit(1);
-                  while(($line=fgets($fp))!==false){
-                      $row=json_decode($line,true);
-                      if(($row['source']??'')==='whatsapp_bot' && strtotime($row['created_at'])>=strtotime('2026-12-24T14:28:00Z') && strtotime($row['created_at'])<strtotime('2026-12-24T14:32:00Z')) $found=true;
-                  }
-              }
-              echo "CHECK $file ".(int)$found."\n";
+          $_SERVER['REQUEST_METHOD']='POST';
+          $_SERVER['HTTP_HOST']='www.wifirapidito.com';
+          $_SERVER['HTTPS']='on';
+          define('RAPIDITO_STAFF_CRM',true);
+          require_once 'proxy_payments.php';
+          require_once 'crm_payment_lib.php';
+          require_once 'banesco_api.php';
+          require_once '../.wifi-rapidito-private/wa-service.php';
+          function getR($path) {
+           $ch=curl_init(str_starts_with($path,'https:')?$path:rtrim(WISPHUB_API_URL,'/').'/'.$path);
+           curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14,CURLOPT_HTTPHEADER=>str_starts_with($path,'https:')?[]:['Authorization: Api-Key '.WISPHUB_TOKEN,'Accept: application/json']]);
+           $r=json_decode(curl_exec($ch),true);
+           if(curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($r)) throw new RuntimeException('query failed');
+           return $r;
           }
+          
+          umask(0077);
+          $dir=paymentAuditPrivateDir();
+          crmCheck(BANESCO_ENV==='PROD' && rapiditoCrmEnabled(),'config');
+          $a=getR("clientes/?limit=300&offset=0");
+          $b=getR("clientes/?limit=300&offset=".count($a['results']));
+          echo "CHECK pagination ".(int)(count($a['results'])===300).' '.(int)($a['count']<5000).' '.(int)($a['results'][0]['id_servicio']!==$b['results'][0]['id_servicio']).' '.(int)empty(array_intersect(array_column($a['results'],'id_servicio'),array_column($b['results'],'id_servicio')))."\n";
           PHP
           ENDPHP
