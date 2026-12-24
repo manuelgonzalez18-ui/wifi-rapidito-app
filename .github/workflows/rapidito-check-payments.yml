@@ -37,26 +37,44 @@ jobs:
       - name: Verify SSH host identity
         run: |
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
-      - name: Install authorized signature key privately on Rapidito
+      - uses: actions/checkout@v4
+        with:
+          ref: e211fa1ec3a34cba2f1e72848f59bf175036f94d
+          persist-credentials: false
+      - name: Stage and validate signed billing handler
         shell: bash
-        env:
-          SIGNING: ${{ secrets.META_APP_SECRET }}
         run: |
           set -euo pipefail
           remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
           target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
           [[ "$target" =~ ^[0-9a-f]{12}$ ]]
-          [[ "$SIGNING" =~ ^[a-fA-F0-9]{32}$ ]]
-          printf '%s' "$SIGNING" | "${remote[@]}" "docker exec -i $target python -B -c '
-          import os,sys,pathlib,stat
-          d=pathlib.Path(\"/var/lib/rapidito-cobros\")
-          d.mkdir(mode=0o700,exist_ok=True)
-          assert not d.is_symlink() and d.stat().st_uid==0 and stat.S_IMODE(d.stat().st_mode)==0o700
-          p=d/\"app-secret\"
-          key=sys.stdin.buffer.read()
-          assert len(key)==32
-          if not p.exists():
-              with os.fdopen(os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o400),\"wb\") as f: f.write(key)
-          assert not p.is_symlink() and p.read_bytes()==key and stat.S_IMODE(p.stat().st_mode)==0o400
-          print(\"CHECK installed_private\")
-          '"
+          cd vps
+          echo '91d07f679790c7103e19ec4c9f0d5846301a3a603ac85445b0efe33c3afbae85  rapidito_cobros.py' | sha256sum -c -
+          echo 'f05b59a40111990d9e2a9d914941a4bf8a88ec456382874ac6eac577edab8031  subscribe_cobros.py' | sha256sum -c -
+          for file in rapidito_cobros.py subscribe_cobros.py; do
+            "${remote[@]}" "docker exec -i $target sh -ec 'umask 077; cat > /app/$file.next; python -m py_compile /app/$file.next; mv /app/$file.next /app/$file'" < "$file"
+          done
+          "${remote[@]}" "docker exec -i $target python -B -" <<'PY'
+          import pathlib,shutil,os,hashlib,hmac,httpx,re
+          import rapidito_cobros as b
+          from subscribe_cobros import run
+          d=pathlib.Path("/var/lib/rapidito-cobros")
+          secret=(d/"app-secret").read_bytes()
+          token=os.environ["META_ACCESS_TOKEN"]
+          assert os.environ["META_WABA_ID"]!=b.WABA
+          ver=os.getenv("META_GRAPH_VERSION","v23.0")
+          assert re.fullmatch("v[0-9]+[.][0-9]+",ver)
+          proof=hmac.new(secret,token.encode(),hashlib.sha256).hexdigest()
+          with httpx.Client(base_url="https://graph.facebook.com/"+ver+"/",headers={"Authorization":"Bearer "+token}) as client:
+              r=client.get(b.PHONE,params={"fields":"display_phone_number","appsecret_proof":proof})
+              print("CHECK proof",r.status_code)
+              assert r.status_code==200
+              print("CHECK",run(client,os.environ["META_WABA_ID"]))
+          b.install(None)
+          live=pathlib.Path("/app/bot_presentation.py")
+          backup=d/"bot_presentation.before"
+          assert "rapidito_cobros" not in live.read_text()
+          if not backup.exists(): shutil.copy2(live,backup)
+          assert live.read_bytes()==backup.read_bytes()
+          print("CHECK backup_verified")
+          PY
