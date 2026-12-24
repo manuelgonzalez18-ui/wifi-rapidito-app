@@ -47,10 +47,34 @@ jobs:
           "${remote[@]}" "bash -se -- $target" <<'REMOTE'
           target="$1"
           set -eo pipefail
-          docker logs --since 2026-12-24T13:17:55Z --until 2026-12-24T13:19:00Z "$target" 2>&1 | awk '
-          /COBROS request accepted/{ok++}
-          /COBROS manual review/{err=1}
-          /lookaside.fbsbx.com.*200 OK/{media++}
-          /1118845377970998.messages/{send=1}
-          END {print "CHECK media,send,accepted,error,single",(media>0),send+0,(ok>0),err+0,(media==1 && ok==1)}'
+          docker logs --since 2026-12-24T13:17:55Z --until 2026-12-24T13:19:00Z "$target" 2>&1 | grep -oE 'graph\.facebook\.com/v[0-9.]+/[0-9]+\?phone_number_id=1118845377970998' | cut -d/ -f3 | cut -d? -f1 | sort -u | docker exec -i "$target" python -B -c '
+          from rapidito_cobros import *
+          import sys
+          ids=sys.stdin.read().split()
+          if len(ids)!=1:
+              print("CHECK no_unique_media")
+              exit(1)
+          async def check():
+              b=Billing(b"test",os.environ["META_ACCESS_TOKEN"],os.getenv("META_GRAPH_VERSION","v23.0"),":memory:")
+              async with httpx.AsyncClient(headers={"Authorization":"Bearer "+b.token},timeout=15) as client:
+                  meta=(await client.get(b.base+ids[0],params={"phone_number_id":PHONE})).raise_for_status().json()
+                  url,mime=meta["url"],meta["mime_type"]
+                  assert urlparse(url).scheme=="https" and urlparse(url).netloc=="lookaside.fbsbx.com" and int(meta["file_size"])<=MAX_FILE
+                  buf=(await client.get(url)).raise_for_status().content
+                  digest=hashlib.sha256(buf).hexdigest()
+                  good=meta.get("sha256") in (digest,base64.b64encode(bytes.fromhex(digest)).decode())
+                  print("CHECK hash,mime,size",good,mime in ("image/jpeg","image/png"),len(buf)<=MAX_FILE)
+                  if not good: return
+                  original=subprocess.run
+                  for mode in ("6","11","3","4"):
+                      def ocr(cmd,**kwargs):
+                          cmd[-1]=mode
+                          return original(cmd,**kwargs)
+                      subprocess.run=ocr
+                      t=read_media(buf,mime)
+                      s=" ".join(unicodedata.normalize("NFKD",t.lower()).encode("ascii","ignore").decode().split())
+                      print("CHECK mode,text,pago,bdv,comprobante,operacion,ref,amount,bs,pass",mode,bool(t),bool(re.search(r"pago\s*movil(?:\s*bdv)?\b",s)),"comercios" in s,"comprobante" in s,"operacion" in s,bool(re.search(r"operacion\b[^0-9]{0,24}\d{6,20}\b",s)),bool(re.search(r"\d[.,]\d\d\s*(?:bs|ves)\b",s)),"bs" in s,receipt(t))
+                      subprocess.run=original
+          asyncio.run(check())
+          ' 2>/dev/null
           REMOTE
