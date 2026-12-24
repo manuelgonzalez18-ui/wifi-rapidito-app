@@ -5,12 +5,12 @@ $day=(new DateTimeImmutable('today',new DateTimeZone('America/Caracas')))->forma
 foreach(['ok','zero','wrong','changed','duplicate','partial','mismatch','short','other','ambiguous','invalid','date','credit'] as $case){
     $post=0;$calls=0;$lock=false;
     $phone='584120000000';
-    $data=['phone'=>'584140000000','holder'=>'Cliente Prueba','bank'=>'0102','sender'=>$phone,'date'=>$day,
+    $data=['phone'=>'584140000000','holder'=>'Cliente Prueba','bank'=>'0102','sender'=>'584160000000','date'=>$day,
         'amount'=>$case==='short'?'123.00':($case==='invalid'?'2500,00':'2500.00'),'reference'=>'001234'];
-    $row=['telefono'=>$phone,'nombre'=>'Cliente Prueba','id_servicio'=>99,'usuario'=>'test'];
+    $row=['telefono'=>$phone,'nombre'=>'Cliénte Prueba','id_servicio'=>99,'usuario'=>'test'];
     $fetch=function($path)use($row,$case,&$calls,&$post){
         if(str_starts_with($path,'https:'))return ['fechaActualizacion'=>gmdate('c'),'promedio'=>100];
-        if(str_contains($path,'telefono='))return ['results'=>$case==='ambiguous'?[$row,['id_servicio'=>12]+$row]:[$row]];
+        if(str_starts_with($path,'clientes/?limit='))return ['count'=>$case==='ambiguous'?2:1,'results'=>$case==='ambiguous'?[$row,['id_servicio'=>12]+$row]:[$row]];
         if(str_ends_with($path,'saldo/'))return ['facturas'=>[['id'=>7,'total'=>$case==='zero'?0:25]]];
         if($path==='clientes/99/')return ['estado'=>'Activo','id_servicio'=>99];
         $calls++;
@@ -36,3 +36,16 @@ foreach([[],[$credit,$credit],[['trnType'=>'DR']]] as $bad){
     catch(DomainException $e){}
 }
 echo "CHECK credit guards passed\n";
+$holder='María López';
+foreach(['unique','missing','multiple','incomplete','overlap'] as $mode) {
+    $fetch=static function($path)use($mode) {
+        $first=str_ends_with($path,'offset=0');
+        $n=$first ? ($mode==='multiple'?'MARIA LOPEZ':'Otro Cliente') : ($mode==='missing'?'Maria Lopez Diaz':' maria  lópez ');
+        return ['count'=>2,'results'=>[['id_servicio'=>$first||$mode==='overlap'?11:12,'nombre'=>$n]],
+            'next'=>$first && $mode!=='incomplete'?'more':null];
+    };
+    try { $got=waFind($holder,$fetch); }
+    catch(DomainException $e){$got=null;}
+    if($got!==($mode==='unique'?'12':null))throw new Exception($mode);
+}
+echo "CHECK name guards passed\n";
