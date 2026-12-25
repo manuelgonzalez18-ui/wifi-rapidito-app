@@ -18,31 +18,21 @@ import httpx
 PHONE = "1118845377970998"
 WABA = "2136859483823540"
 MAX_FILE = 5 * 1024 * 1024
-REQUEST = """¡Hola! 👋 Muchas gracias por enviar tu comprobante de pago.
-
-Para poder validar tu transferencia y registrar tu mensualidad en *Wifi Rapidito* lo más pronto posible, por favor envíanos los siguientes datos en un solo mensaje, una línea por dato, en este orden:
-
-- *Nombre del titular* del servicio:
-- *Fecha* del pago (DD/MM/AAAA):
-- *Banco* de origen (código de 4 dígitos):
-- *Número de teléfono* afiliado al Pago Móvil (desde donde se envió):
-- *Monto exacto* en bolívares con punto y dos decimales, sin separador de miles (ejemplo 12345.67):
-- *Referencia* (últimos 6 dígitos):
-
-Si pagaste en la promoción de pronto pago, agrega una línea que diga «Pagué en promoción».\n\nApenas nos confirmes estos datos, procedemos a validar y acreditar tu pago. ¡Gracias por tu preferencia! ⚡"""
 
 
 def receipt(text):
     s = unicodedata.normalize("NFKD", text.lower()).encode("ascii","ignore").decode()
     s = " ".join(s.split())
-    if re.search(r"rechazad|pendiente|fallid|reversad|anulad|cancelad|procesando|no (se )?(realiz|aprob|complet|proces)|insuficiente|error", s):
+    if re.search(r"en proceso|rechazad|pendiente|fallid|reversad|anulad|cancelad|procesando|no (se )?(realiz|aprob|complet|proces)|insuficiente|error", s):
         return False
     # A BDV screenshot can lose accents and reference digits in OCR.
-    # This match only asks for details, including the reference.
+    # Missing or ambiguous fields are requested in chat.
     fields = ("fecha", "origen", "destino", "banco", "concepto", "identificaci")
     if ("comprobante" in s and "comercios" in s
             and re.search(r"\d[.,]\d\d\s*(?:bs|ves)\b", s)
             and sum(label in s for label in fields) >= 3):
+        return True
+    if 'tpago' in s and 'referencia' in s and 'bs' in s and 'exitos' in s:
         return True
     return all(re.search(pattern, s) for pattern in (
         r"\bpago\s*movil(?:\s*bdv)?\b|transferencia|pago realizado|operacion exitosa|comprobante de pago",
@@ -134,23 +124,29 @@ class Billing:
         if meta.get("sha256") not in (digest,base64.b64encode(bytes.fromhex(digest)).decode()):
             return
         text = await asyncio.to_thread(read_media,bytes(buf),mime)
-        if not receipt(text) or re.search(r"rechazad|fallid|no pasó|no paso|pendiente|reversad|cancelad",item.get("caption",""),re.I):
+        if not receipt(text) or re.search(r"rechazad|fallid|no pasó|no paso|pendiente|reversad|cancelado por el banco",item.get("caption",""),re.I):
             return await self.image_help(sender,now)
+        await self.capture(msg,text,digest,client)
+
+    async def capture(self,msg,text,digest,client):
+        if __package__:
+            from . import rapidito_reply as reply
+        else:
+            import rapidito_reply as reply
+        sender,stamp=msg['from'],int(msg['timestamp'])
         def key(value):
             return hmac.digest(self.secret,value.encode(),"sha256").hex()
-        if not await asyncio.to_thread(reserve,self.db,key(sender),key(mid),digest,int(msg["timestamp"])):
+        if not await asyncio.to_thread(reserve,self.db,key(sender),key(msg['id']),digest,stamp):
             return
-        caption=item.get('caption','')
-        if caption:
-            if __package__:
-                from .rapidito_reply import parse,handle,receipt_parts,CARACAS,datetime,promotion_lines
-            else:
-                from rapidito_reply import parse,handle,receipt_parts,CARACAS,datetime,promotion_lines
-            day=datetime.fromtimestamp(int(msg['timestamp']),CARACAS).date()
-            if promotion_lines(caption)[1] is not None or parse(caption,day) or receipt_parts(caption,day):
-                return await handle(self,dict(msg,type='text',text={'body':caption}))
+        day=reply.datetime.fromtimestamp(stamp,reply.CARACAS).date()
+        hints=reply.read_fields(text,day)
+        await asyncio.to_thread(reply.collect,self.db,key(sender),hints,int(time.time()),stamp,True)
+        caption=msg[msg['type']].get('caption','')
+        body,promo=reply.promotion_lines(caption)
+        if reply.parse(body,day) or reply.short_reply(body,day) or (promo is not None and not body.strip()):
+            return await reply.handle(self,dict(msg,type='text',text={'body':caption}))
         result = await client.post(self.base+PHONE+"/messages",json={
-            "messaging_product":"whatsapp","to":sender,"type":"text","text":{"body":REQUEST}})
+            "messaging_product":"whatsapp","to":sender,"type":"text","text":{"body":reply.prompt(hints)}})
         result.raise_for_status()
         print("COBROS request accepted",flush=True)
 

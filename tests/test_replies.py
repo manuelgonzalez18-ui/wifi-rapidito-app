@@ -70,8 +70,9 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             payload=post.await_args.kwargs['json']
             self.assertEqual(payload['to'],msg['from'])
             self.assertEqual(payload['text']['body'],PAYMENT_GUIDE)
-            for word in ['comprobante','titular','Fecha','banco','Teléfono','23724.16','6 dígitos']:
+            for word in ['comprobante','titular','teléfono']:
                 self.assertIn(word,PAYMENT_GUIDE)
+            self.assertNotIn('6 dígitos',PAYMENT_GUIDE)
             collect_mock.assert_not_called()
 
     def test_promise_dates(self):
@@ -231,7 +232,7 @@ class Replies(unittest.IsolatedAsyncioTestCase):
                         await b.process(dict(msg,type='text',text={'body':text}),None)
                         self.assertTrue(bank.await_args.args[0]['early_payment'])
                     if mode=='parts':
-                        for i,part in enumerate(['Titular: Cliente Prueba','01/01/2026','Banco de Venezuela','04120000000','1234.50','123456']):
+                        for i,part in enumerate(['Titular: Cliente Prueba','01/01/2026','Banco de Venezuela','1234.50','123456','04120000000']):
                             bank.assert_not_awaited()
                             await b.process(dict(msg,type='text',timestamp=str(now-9+i),id=str(i),text={'body':part}),None)
                     await b.process(msg,c)
@@ -250,3 +251,49 @@ class Replies(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*b.tasks)
         self.assertEqual(calls,[1,2,3])
         self.assertFalse(b.pending)
+
+    def test_recognize(self):
+        day=datetime(2026,12,24).date()
+        sample="""PagomóvilBDV Comercios
+        23.724,16 Bs
+        Fecha: 14/12/2026
+        Operación: 001234005678
+        Origen: 0102****1234
+        Destino: 04120000000
+        Banco: 0134 - BANESCO"""
+        expected={'date':'2026-12-14','bank':'0102','reference':'005678','amount':'23724.16'}
+        self.assertEqual(read_fields(sample,day),expected)
+        self.assertEqual(read_fields(sample.replace('23.724,16','23,724.16'),day),expected)
+        self.assertNotIn('amount',read_fields(sample+'\nMonto Bs 23.800,99',day))
+        self.assertNotIn('bank',read_fields('Banco receptor: Banesco\nDestino: 0134',day))
+        self.assertNotIn('date',read_fields('31/02/2026',day))
+        self.assertNotIn('reference',read_fields('Referencia 123456\nReferencia 234567',day))
+        self.assertIn('referencia',prompt({k:v for k,v in expected.items() if k!='reference'}))
+        self.assertNotIn('Banco',prompt(expected))
+        self.assertEqual(read_fields('Banco emisor: BANESCO BANCO UNIVERSAL\nBanco receptor: Mercantil',day),{'bank':'0134'})
+        self.assertEqual(short_reply('Buenas tardes',day),{})
+        self.assertEqual(short_reply('Ana Díaz 0412-0000000',day),{'holder':'Ana Díaz','phone':'584120000000'})
+
+    async def test_two_data(self):
+        for parts in [('Ana Díaz\n04120000000',),('Ana Díaz','04120000000'),('04120000000','Ana Díaz')]:
+            with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.portal',new_callable=AsyncMock,return_value='registered') as bank, patch('vps.rapidito_reply.send_notice',new_callable=AsyncMock):
+                b=Billing(b'key','fake','v23.0',d+'/db')
+                Path(d+'/portal-key').write_bytes(b'a'*64)
+                now=int(time.time())
+                msg={'id':'mid','from':'584140000000','timestamp':str(now),'type':'image','image':{}}
+                c=AsyncMock()
+                c.post.return_value=httpx.Response(200,request=httpx.Request('POST','https://example.invalid'))
+                await b.capture(msg,'PagoMovilBDV 23.724,16 Bs\nFecha 14/12/2025\nOperación 001234005678\nPromoción', 'file', c)
+                request=c.post.await_args.kwargs['json']['text']['body']
+                for key in ('Monto','Fecha','Banco','referencia'):
+                    self.assertNotIn(key,request)
+                for text in parts:
+                    bank.assert_not_awaited()
+                    await b.process(dict(msg,type='text',text={'body':text}),None)
+                await b.process(dict(msg,type='text',text={'body':parts[-1]}),None)
+                bank.assert_awaited_once()
+                data=bank.await_args.args[0]
+                self.assertNotIn('early_payment',data)
+                self.assertNotIn('_ocr',data)
+                self.assertEqual(data['phone'],'584120000000')
+                self.assertEqual(data['reference'],'005678')

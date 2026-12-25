@@ -21,6 +21,7 @@ jobs:
           php -l public/crm_payment_lib.php
           php tests/wa.php
       - name: Deploy and verify on Hostinger
+        if: contains(github.event.head_commit.message, '[bot-only]') == false
         env:
           HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
           HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
@@ -139,27 +140,31 @@ jobs:
           def verify(file,expected):
               if hashlib.sha256(file.read_bytes()).hexdigest()!=expected:
                   raise RuntimeError('Unexpected version '+file.name)
-          verify(p,'07105a5d831ab48a9b9c3ac8dcd0b04e02418df3afe03be9eb567768345d2cd2')
-          verify(a,'5ef204445f2da8a7fcdbc04a101f4b1a779cc8310c04f293f1f2bc2745b29ed6')
-          verify(q,'85ea3fbf5d36cfc0146577e12b49ed5cc4466a99311e0f4ace41597c915e62d4')
-          verify(t,'94d353e04cb87386281ed118a564d437dd9f77fca9cb6ca5cde55cbc8548232d')
+          verify(p,'85ea3fbf5d36cfc0146577e12b49ed5cc4466a99311e0f4ace41597c915e62d4')
+          verify(a,'94d353e04cb87386281ed118a564d437dd9f77fca9cb6ca5cde55cbc8548232d')
+          verify(q,'b0b5a5b5fb6626b658f6118a4f5baa1fe5373eb55704abe6e5091a16eeaf1eba')
+          verify(t,'fafa3c8fb398b774bdc3a63d4ab6cb4d78a3f0774df4366ddd5442e5da71794c')
           compile(t.read_bytes(),str(t),'exec')
           mod={}
           exec(compile(q.read_bytes(),str(q),'exec'),mod)
           assert mod['promotion_lines']('Pagué en promoción')==('',True)
           assert not mod['promotion_lines']('No pagué en promoción')[1]
           assert not mod['promotion_lines']('¿Hay promoción?')[1]
+          day=datetime.date(2026,12,24)
+          fields=mod['read_fields']('PagomovilBDV Comercios 23.724,16 Bs Fecha 10/12/2026 Operacion 001234005678',day)
+          assert fields==dict(date='2026-12-10',reference='005678',bank='0102',amount='23724.16')
+          assert set(mod['short_reply']('Cliente Prueba\n04120000000',day))=={'holder','phone'}
           assert os.getenv('WISPHUB_API_KEY')
           import time,asyncio
           probe={'probe':True,'ts':int(time.time()),'nonce':os.urandom(20).hex()}
           assert asyncio.run(mod['portal'](probe,pathlib.Path('/var/lib/rapidito-cobros/portal-key').read_bytes().strip()))=='ready'
           print('CHECK portal_ready')
-          shutil.copy2(a,a.with_suffix('.before-promo'))
-          shutil.copy2(p,p.with_suffix('.before-promo'))
+          shutil.copy2(a,a.with_suffix('.before-simple'))
+          shutil.copy2(p,p.with_suffix('.before-simple'))
           os.replace(q,p)
           try: os.replace(t,a)
           except Exception:
-              shutil.copy2(p.with_suffix('.before-promo'),p)
+              shutil.copy2(p.with_suffix('.before-simple'),p)
               raise
           print('CHECK parser_installed')
           PY
@@ -167,7 +172,7 @@ jobs:
           for i in {1..15}; do
            if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
           import rapidito_reply,httpx,hmac,pathlib,rapidito_cobros
-          assert hasattr(rapidito_cobros.Billing,'image_help') and hasattr(rapidito_reply,'promotion_lines')
+          assert hasattr(rapidito_cobros.Billing,'capture') and hasattr(rapidito_reply,'read_fields')
           data=b'{"object":"whatsapp_business_account","entry":[]}'
           sig='sha256='+hmac.digest(pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes().strip(),data,'sha256').hex()
           r=httpx.post('https://webhook.wifirapidito.com/webhook',content=data,headers={'Content-Type':'application/json','X-Hub-Signature-256':sig},timeout=6)
@@ -177,8 +182,8 @@ jobs:
            then exit 0; fi
            sleep 3
           done
-          docker exec "$target" mv /app/rapidito_cobros.before-promo /app/rapidito_cobros.py
-          docker exec "$target" mv /app/rapidito_reply.before-promo /app/rapidito_reply.py
+          docker exec "$target" mv /app/rapidito_cobros.before-simple /app/rapidito_cobros.py
+          docker exec "$target" mv /app/rapidito_reply.before-simple /app/rapidito_reply.py
           docker restart "$target" >/dev/null
           exit 1
           REMOTE

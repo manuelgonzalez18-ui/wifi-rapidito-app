@@ -87,8 +87,10 @@ def promotion_lines(body):
         clean=re.sub(r'^(?:hola|buenos dias|buenas tardes|buenas noches)[, ]+', '', clean)
         if re.fullmatch(r'(?:no (?:pague|pago|participe) (?:en |con |por )?(?:la )?(?:promo(?:cion)?|pronto pago)|sin promocion|pago regular)',clean):
             claim=False
+        elif claim is not False and clean in ('en promo','en promocion','si corresponde a la promocion de pronto pago'):
+            claim=True
         elif claim is not False and re.fullmatch(
-            r'(?:(?:yo )?(?:ya )?(?:pague|pago|pago realizado|realice (?:el |mi )?pago|hice (?:el |mi )?pago|mi pago (?:fue|es)|aproveche|me acogi)(?: (?:en|con|por|de|a|del))? )?'
+            r'(?:(?:yo )?(?:ya )?(?:pague|pago|cancele|pago realizado|realice (?:el |mi )?pago|hice (?:el |mi )?pago|mi pago (?:fue|es)|aproveche|me acogi)(?: (?:en|con|por|de|a|del))? )?'
             r'(?:(?:la|el) )?(?:promo(?:cion)?(?: de inicio)?(?: (?:por |de )?pronto pagos?)?|pronto pagos?)'
             r'(?: (?:de |por )?\$?19(?:[.,]00)? *(?:\$|usd|dolares)?)?',clean):
             claim=True
@@ -132,7 +134,7 @@ def parse(body,today=None):
         out[field]=val
     return out
 
-def collect(db,key,fields,now,stamp):
+def collect(db,key,fields,now,stamp,ocr=False):
     with sqlite3.connect(db,timeout=5) as c:
         c.execute("BEGIN IMMEDIATE")
         c.execute("CREATE TABLE IF NOT EXISTS replies(k TEXT PRIMARY KEY, started INTEGER, data TEXT, state TEXT)")
@@ -143,12 +145,20 @@ def collect(db,key,fields,now,stamp):
         saved=c.execute("SELECT data,state FROM replies WHERE k=? AND started=?",(key,row[0])).fetchone()
         if saved and saved[1]!='partial': return
         data=json.loads(saved[0]) if saved else {}
+        hints=set(data.pop('_ocr',[]))
+        if ocr:
+            hints.update(fields)
+        else:
+            for k in hints.intersection(fields):
+                data.pop(k,None)
+            hints.difference_update(fields)
         if any(k in data and data[k]!=v for k,v in fields.items()):
             if not set(FIELDS).issubset(fields) and any(
                     k!='early_payment' and k in data and data[k]!=v for k,v in fields.items()): return
-            if set(FIELDS).issubset(fields): data={}
+            if set(FIELDS).issubset(fields): data={k:v for k,v in data.items() if k=='early_payment'}
         data.update(fields)
         ready=set(FIELDS).issubset(data)
+        if hints and not ready: data["_ocr"]=sorted(hints)
         c.execute("INSERT OR REPLACE INTO replies VALUES(?,?,?,?)",(key,row[0],'' if ready else json.dumps(data),'checking' if ready else 'partial'))
         if ready: return data
 
@@ -160,20 +170,8 @@ async def portal(payload,secret):
         r.raise_for_status()
         return r.json()['state']
 
-PAYMENT_GUIDE = """¡Hola! 👋 Con gusto te ayudamos a validar tu pago en *Wifi Rapidito*.
-
-📸 Primero, envíanos una foto o captura legible del *comprobante de pago* por este chat.
-
-Cuando te confirmemos que lo recibimos, envía estos datos en *un solo mensaje*, uno por línea y en este orden:
-
-1. Nombre completo del titular del servicio
-2. Fecha del pago (DD/MM/AAAA)
-3. Código del banco de origen (4 dígitos)
-4. Teléfono desde el que hiciste el Pago Móvil
-5. Monto exacto en Bs, con punto y dos decimales (ejemplo 23724.16)
-6. Últimos 6 dígitos de la referencia
-
-Escribe solo los datos, sin numerarlos. ¡Gracias! ⚡""" + "\n" + PROMO_NOTE
+PAYMENT_GUIDE = """¡Hola! 👋 Para validar tu pago en *Wifi Rapidito*, envía una foto completa y legible del comprobante. 📸
+También necesitamos el nombre y apellido del titular del servicio y el teléfono desde el que hiciste el Pago Móvil. Puedes escribirlos junto a la foto o después.""" + "\n" + PROMO_NOTE
 
 def wants_validation(body):
     if not isinstance(body,str) or len(body)>240:
@@ -416,9 +414,88 @@ async def promise_chat(b,msg,sender,key,body,now,stamp):
 
 MENU = ('¡Hola! 👋 Soy Rapidito, el asistente de *Wifi Rapidito*. ¿En qué puedo ayudarte?\n\n'
         'Escribe *validar pago*, *promesa de pago* o *soporte técnico*. Si ya pagaste, puedes enviar una foto legible del comprobante.')
-READY = ('Recibimos tu comprobante. Para continuar, envía en un solo mensaje estos datos, uno por línea y en este orden.\n\n'
-         'Nombre completo del titular\nFecha del pago (DD/MM/AAAA)\nCódigo del banco de origen (4 dígitos)\n'
-         'Teléfono del Pago Móvil\nMonto en Bs con dos decimales (ejemplo 23724.16)\nÚltimos 6 dígitos de la referencia') + '\n' + PROMO_NOTE
+PROMPTS = {
+    'holder':'👤 Nombre y apellido del titular del servicio',
+    'phone':'📱 Teléfono desde el que hiciste el Pago Móvil',
+    'date':'Fecha del pago (DD/MM/AAAA)',
+    'bank':'Banco de origen (nombre o código de 4 dígitos)',
+    'amount':'Monto exacto en Bs (ejemplo 23724.16)',
+    'reference':'Últimos 6 dígitos de la referencia',
+}
+
+def prompt(data):
+    missing=[v for k,v in PROMPTS.items() if k not in data]
+    note='' if 'early_payment' in data else '\n\n'+PROMO_NOTE
+    return ('¡Gracias por tu comprobante! 👋 Para validar tu pago en *Wifi Rapidito*, envíanos lo que falta, un dato por línea.\n\n'
+            + '\n'.join(missing) + note)
+
+READY = prompt({})
+
+def read_fields(text,today):
+    """OCR is a hint only. Never derive the holder, phone or promotion from it."""
+    s=fold(text[:32000])
+    out={}
+    def unique(key,values):
+        values=set(values)
+        if len(values)==1:
+            out[key]=values.pop()
+    dates=re.findall(r'\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d\d-\d\d)\b',s)
+    if len(set(dates))==1:
+        try:
+            date=payment_date(dates[0],today)
+            if date<=today.isoformat():
+                out['date']=date
+        except ValueError:
+            pass
+    refs=re.findall(r'\b(?:ref(?:erencia)?|operacion|transaccion|comprobante|tpago)\b[\s.:#º°-]{0,12}(\d{6,24})\b',s)
+    unique('reference',[x[-6:] for x in refs])
+    money=r'(?<![\d.,])(\d{1,3}(?:\.\d{3})+,\d{2}|\d{1,3}(?:,\d{3})+\.\d{2}|\d{1,10}[.,]\d{2})(?![\d.,])'
+    values=re.findall(r'\b(?:bs|ves|monto|importe)\b[.):\s-]{0,10}'+money,s)
+    values+=re.findall(money+r'\s*(?:bs|ves)\b',s)
+    amounts=[re.sub('[.,]','',v[:-3])+'.'+v[-2:] for v in values]
+    unique('amount',[v for v in amounts if parse('Monto: '+v,today)])
+    # Only source labels, never the receiving bank or a phone prefix.
+    banks=[]
+    for value in re.findall(r'\b(?:banco (?:emisor|de origen|origen)|entidad emisora|origen)\s*:?\s*([^\n]{1,70})',s):
+        code=re.match(r'(0\d{3})(?!\d)',value)
+        if code and code[1] in BANKS.values():
+            banks.append(code[1])
+        if not code:
+            for name,num in BANKS.items():
+                if re.match(r'(?:banco (?:de |del )?)?'+name+r'\b',value):
+                    banks.append(num)
+    if re.search(r'\bpago\s*movil\s*bdv\b',s):
+        banks.append('0102')
+    if re.search(r'\benviar\s+tpago\b',s) and 'mercantil' in s:
+        banks.append('0105')
+    unique('bank',banks)
+    return out
+
+def partial_data(db,key,stamp):
+    with sqlite3.connect(db) as c:
+        if not c.execute("SELECT 1 FROM sqlite_master WHERE name='replies'").fetchone():
+            return {}
+        row=c.execute("SELECT data FROM replies WHERE k=? AND started=? AND state='partial'",(key,stamp)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+def short_reply(body,today):
+    # A bare name is allowed only during receipt intake.
+    if not isinstance(body,str) or len(body)>500:
+        return {}
+    body=re.sub(r'\s*[,;]?\s+(?=(?:\+?58|0)?4(?:[ ()-]*\d){9}\s*$)','\n',body.strip())
+    fields={}
+    for line in body.splitlines():
+        line=line.strip()
+        if not line: continue
+        value=receipt_parts(line,today)
+        if not value and re.fullmatch(r'\d{1,10},\d\d',line):
+            value=parse('Monto: '+line.replace(',','.'),today)
+        if not value and not re.search(r'\b(hola|gracias|buenas?|buenos|pago|pague|pagar|cancele|cancelar|validar|internet|wifi|promocion|promo|servicio|tengo|quiero|ayuda|espero|favor|listo|soporte|confirmar|enviado|promesa|cuando|comprobante|no|si|mi|ya|ok|esta|para|pueden|necesito|banco|nombre|titular)\b',fold(line)) and 2<=len(line.split())<=6:
+            value=parse('Titular: '+line,today)
+        if not value or fields.keys() & value.keys(): return {}
+        fields.update(value)
+    return fields
+
 RESULTS = {
     'registered':'✅ Tu pago quedó registrado y WispHub confirmó que el servicio está activo. ¡Gracias por tu pago!',
     'submitted':'El banco confirmó el pago. Aún falta confirmar el registro y la activación en WispHub. No repitas el pago.',
@@ -451,8 +528,10 @@ async def follow_up(b,sender,key,now,body,has_fields=False):
         reply,tag=PAYMENT_GUIDE,'guide'
     else:
         reply,tag=MENU,'menu'
-    if current and current[1]=='partial' and has_fields:
-        reply='Gracias. Si envías los datos por separado, escribe *Titular* seguido de dos puntos y el nombre completo. También puedes enviar los seis datos juntos.\n\n'+READY
+    if current and current[1]=='partial':
+        saved=await asyncio.to_thread(partial_data,b.db,key,current[0])
+        reply=prompt(saved)
+        tag+=':'+','.join(sorted(saved))
     await send_notice(b,sender,tag+':'+key,now,reply)
 
 def receipt_parts(body,today):
@@ -497,7 +576,7 @@ async def handle(b,msg):
     if not fields and isinstance(body,str) and not needs_support(body) and not wants_promise(body):
         receipt=await asyncio.to_thread(current_receipt,b.db,key,now)
         if receipt and receipt[1]=='partial' and not await asyncio.to_thread(promise_store,b.db,key,'read',now):
-            fields=receipt_parts(body,datetime.fromtimestamp(stamp,CARACAS).date())
+            fields=short_reply(body,datetime.fromtimestamp(stamp,CARACAS).date())
     if claim is not None and (fields or not body.strip()):
         fields['early_payment']=claim
     if not fields or (set(fields)=={'holder','date'} and await asyncio.to_thread(promise_store,b.db,key,'read',now)):

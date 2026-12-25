@@ -86,7 +86,11 @@ class Test(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(b.process(m,c),b.process(m,c))
                 await b.process(dict(m,id="fake2"),c)
         self.assertEqual(len(sent),1)
-        self.assertEqual(sent[0]["text"]["body"],REQUEST)
+        body=sent[0]["text"]["body"]
+        self.assertIn("titular",body)
+        self.assertIn("Teléfono",body)
+        self.assertNotIn("Monto exacto",body)
+        self.assertNotIn("referencia",body)
     async def test_route(self):
         q,regular,status=[],[],[]
         b=Billing(b'test','test','v23.0',':memory:')
