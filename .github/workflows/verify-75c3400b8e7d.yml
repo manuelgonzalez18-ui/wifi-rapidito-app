@@ -1,0 +1,101 @@
+name: Temporary read-only reconciliation
+on:
+  push:
+    branches: [ops/verify-75c3400b8e7d]
+    paths: ['.github/workflows/verify-75c3400b8e7d.yml']
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 19
+    steps:
+      - name: Install single-use read-only check and remove after use
+        env:
+          HOST: ${{ secrets.HOSTINGER_HOST }}
+          USERNAME: ${{ secrets.HOSTINGER_USER }}
+          DEPLOY_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > ~/.ssh/reconcile
+          ssh-keyscan -T 10 -p 65002 -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh -o BatchMode=yes -i ~/.ssh/reconcile -p 65002 "$USERNAME@$HOST" bash -s <<'REMOTE'
+          set -eu
+          umask 077
+          cd "$HOME/domains/wifirapidito.com"
+          file=public_html/reconcile_75c3400b8e7d.php
+          stage=.wifi-rapidito-private/reconcile_75c3400b8e7d.php
+          test ! -e "$file"
+          trap 'rm -f "$stage" "$file"' EXIT
+          cat > "$stage" <<'PHP'
+          <?php
+          ini_set('display_errors','0');
+          header('Cache-Control: no-store');
+          header('Content-Type: application/json');
+          http_response_code(403);
+          if (empty($_SERVER['HTTPS']) || $_SERVER['HTTPS']==='off' || $_SERVER['REQUEST_METHOD']!=='POST'
+              || time()>filemtime(__FILE__)+900 || time()>1798225093) exit;
+          $body=file_get_contents('php://input',false,null,0,2049);
+          $key=$_SERVER['HTTP_X_ONCE']??'';
+          if(strlen($key)!==64 || strlen($body)>2048 || !hash_equals('75c3400b8e7da37d7a3c7e993b63dcc11f35eb888e02af6a7d07b859506f555b',hash('sha256',$key.$body))) exit;
+          if(!@unlink(__FILE__))exit;
+          unset($key);
+          umask(0077);
+          define('RAPIDITO_STAFF_CRM',true);
+          $dir=dirname(__DIR__).'/.wifi-rapidito-private';
+          require_once __DIR__.'/banesco_api.php';
+          require_once __DIR__.'/crm_payment_lib.php';
+          require_once __DIR__.'/payment_audit_lib.php';
+          require_once $dir.'/wa-service.php';
+          if(BANESCO_ENV!=='PROD')exit;
+          $h=curl_init('https://ve.dolarapi.com/v1/historicos/dolares/oficial');
+          curl_setopt_array($h,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14]);
+          $rates=json_decode(curl_exec($h),true);
+          if(curl_getinfo($h,CURLINFO_HTTP_CODE)!==200)$rates=null;
+          $answers=[];
+          foreach(json_decode($body,true) as [$invoice,$reference,$date,$amount,$bank,$phone,$promo]){
+              $price='unknown';
+              try{
+                  if($promo){crmCheck((float)$amount>=17000,'amount');}
+                  else waCheckMonthly($date,$amount,fn($url)=>$rates);
+                  $price='ok';
+              }catch(Throwable $e){$price='review';}
+              $status='error';
+              try{
+                  $result=BanescoAPI::checkTransaction($reference,['paymentDate'=>$date,'amount'=>(float)$amount,'bankId'=>$bank,'phoneNum'=>$phone]);
+                  $status=match((string)($result['code']??'')){'70001'=>'not_found','AMOUNT_MISMATCH'=>'amount_mismatch','EMPTY_TRANSACTION'=>'empty',default=>'not_confirmed'};
+                  if(($result['success']??false)===true){
+                      $status='mismatch';
+                      crmVerifyCredit(compact('reference','date','amount'),waCredit($result));
+                      $status='confirmed';
+                  }
+              }catch(Throwable $e){}
+              $duplicate='clear';
+              try{
+                  foreach([$dir.'/transfer-claims.jsonl',paymentAuditStorePath()] as $path){
+                      $fh=fopen($path,'r');
+                      crmCheck($fh && flock($fh,LOCK_SH),'history');
+                      while(($line=fgets($fh))!==false){
+                          if(trim($line)==='')continue;
+                          $a=json_decode($line,true,512,JSON_THROW_ON_ERROR);
+                          crmCheck(is_array($a),'row');
+                          if(ltrim((string)($a['invoice_id']??''),'0')===$invoice ||
+                              (substr($a['payment_date']??'',0,10)===$date && substr(trim((string)(($a['banesco_reference']??'')?:($a['reference']??''))),-6)===$reference))$duplicate='match';
+                      }
+                      crmCheck(feof($fh),'history');
+                      fclose($fh);
+                  }
+              }catch(Throwable $e){$duplicate='unknown';}
+              $desc=(string)($result['message']??'');
+              $code=(string)($result['code']??'');
+              $kind=preg_match('/no (se )?(encontr|existe|hay|localiz).{0,65}(movimiento|transacci|operaci|registro|resultado|pago|referencia)|sin resultados|transaction not found/iu',$desc)?'transaction_not_found':'indeterminate';
+              $answers[]=[$status,$price,$duplicate,strlen($code),$kind];
+          }
+          http_response_code(200);
+          echo json_encode($answers);
+          PHP
+          php -l "$stage" >/dev/null
+          mv "$stage" "$file"
+          for i in {1..180}; do test -e "$file" || exit 0; sleep 5; done
+          REMOTE
