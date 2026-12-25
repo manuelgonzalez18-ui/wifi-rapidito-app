@@ -120,3 +120,26 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(q),4)
         self.assertEqual(len(regular),2)
 if __name__=='__main__':unittest.main()
+
+class ReceiptFormats(unittest.TestCase):
+    def test_intake(self):
+        for text in (
+            "Recibo Número de referencia 000123456 Celular de origen Celular de destino Monto de la operación Bs. 1.242,50",
+            "Resultado Número de Referencia 123456 Teléfono pagador Teléfono receptor Banco destino Monto: 1.200,00",
+            "Enviar TPago Mercantil Beneficiario Referencia 123456 Monto (Bs.) 1.300,00",
+        ):
+            self.assertTrue(receipt(text))
+            for status in ("pendiente", "rechazada", "no exitosa", "no se pudo completar", "reversado"):
+                self.assertFalse(receipt(text + " " + status))
+        self.assertFalse(receipt("Recibo referencia 123456 Monto Bs 1500,00"))
+
+    def test_sparse_retry(self):
+        from unittest.mock import patch
+        def result(s):
+            return subprocess.CompletedProcess([],0,s.encode())
+        with patch("subprocess.run",side_effect=[result("ilegible"), result(sample)]) as run:
+            self.assertEqual(read_media(b"\xff\xd8\xff","image/jpeg"),sample)
+            self.assertEqual(run.call_args.args[0][-1],"11")
+        with patch("subprocess.run",return_value=result(sample+" pendiente")) as run:
+            self.assertFalse(receipt(read_media(b"\xff\xd8\xff","image/jpeg")))
+            run.assert_called_once()

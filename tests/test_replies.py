@@ -200,7 +200,7 @@ class Replies(unittest.IsolatedAsyncioTestCase):
                 await b.process(msg,client)
                 await b.process(msg,client)
             post.assert_awaited_once()
-            self.assertIn('No pude identificar',post.await_args.kwargs['json']['text']['body'])
+            self.assertIn('No pudimos leerlo automáticamente',post.await_args.kwargs['json']['text']['body'])
 
     def test_promotion_claims(self):
         for line in ['Pagué en promoción', 'Pague en la promo de 19$', 'Pronto pago', 'Pagué en la promoción de inicio por pronto pagos', 'Mi pago fue por la promoción']:

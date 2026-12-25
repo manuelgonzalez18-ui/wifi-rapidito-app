@@ -20,10 +20,16 @@ WABA = "2136859483823540"
 MAX_FILE = 5 * 1024 * 1024
 
 
+def blocked(text):
+    s = unicodedata.normalize("NFKD", text.lower()).encode("ascii","ignore").decode()
+    s = " ".join(s.split())
+    return bool(re.search(r"no exitos|no fue (?:aprobad|procesad|realizad)|no se pudo|en proceso|rechazad|pendiente|fallid|reversad|anulad|cancelad|procesando|no (se )?(realiz|aprob|complet|proces)|insuficiente|error", s))
+
+
 def receipt(text):
     s = unicodedata.normalize("NFKD", text.lower()).encode("ascii","ignore").decode()
     s = " ".join(s.split())
-    if re.search(r"en proceso|rechazad|pendiente|fallid|reversad|anulad|cancelad|procesando|no (se )?(realiz|aprob|complet|proces)|insuficiente|error", s):
+    if blocked(text):
         return False
     # A BDV screenshot can lose accents and reference digits in OCR.
     # Missing or ambiguous fields are requested in chat.
@@ -33,6 +39,16 @@ def receipt(text):
             and sum(label in s for label in fields) >= 3):
         return True
     if 'tpago' in s and 'referencia' in s and 'bs' in s and 'exitos' in s:
+        return True
+    # Banesco Recibo and interbank Resultado screens can omit "pago movil".
+    # Only classify for intake. Bank confirmation is still required.
+    if (re.search(r"\b(?:recibo|resultado|operacion exitosa|comprobante|tpago|pago movil|pagomovil)\b",s)
+            and re.search(r"\b(?:referencia|operacion|transaccion|tpago)\b[^0-9]{0,24}\d{6,20}\b",s)
+            and re.search(r"\b(?:bs|ves|monto|importe)\b[^0-9]{0,24}\d[\d.,]*[.,]\d{2}\b",s)
+            and (("origen" in s and "destino" in s)
+                 or ("pagador" in s and "receptor" in s)
+                 or ("emisor" in s and "receptor" in s)
+                 or ("tpago" in s and "beneficiario" in s and "mercantil" in s))):
         return True
     return all(re.search(pattern, s) for pattern in (
         r"\bpago\s*movil(?:\s*bdv)?\b|transferencia|pago realizado|operacion exitosa|comprobante de pago",
@@ -53,10 +69,21 @@ def read_media(blob, mime):
         return ""
     # No access to the bot environment in document readers.
     prefix = ["setpriv","--reuid=65534","--regid=65534","--clear-groups","--no-new-privs"] if os.getuid()==0 else []
-    p = subprocess.run([*prefix,"prlimit","--as=536870912","--cpu=10","--",*args],
-                       cwd="/tmp",input=blob, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                       env={"PATH":"/usr/bin:/bin","OMP_THREAD_LIMIT":"1"}, timeout=12)
-    return p.stdout[:32000].decode(errors="ignore") if p.returncode == 0 else ""
+    def run(command):
+        try:
+            p = subprocess.run([*prefix,"prlimit","--as=536870912","--cpu=10","--",*command],
+                               cwd="/tmp",input=blob, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               env={"PATH":"/usr/bin:/bin","OMP_THREAD_LIMIT":"1"}, timeout=12)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return p.stdout[:32000].decode(errors="ignore") if p.returncode == 0 else ""
+    text = run(args)
+    if args[0]=="tesseract" and not blocked(text) and not receipt(text):
+        sparse = run([*args[:-1],"11"])
+        if blocked(sparse) or receipt(sparse):
+            return sparse
+    return text
+
 
 
 def reserve(db, sender, mid, digest, now):
@@ -82,14 +109,21 @@ class Billing:
         self.tasks = set()
         self.pending = {}
 
-    async def image_help(self,sender,now):
+    async def image_help(self,sender,now,uncertain=False):
         if __package__:
             from .rapidito_reply import send_notice
         else:
             from rapidito_reply import send_notice
         key=hmac.digest(self.secret,sender.encode(),"sha256").hex()
-        await send_notice(self,sender,"media:"+key,now,
-            "No pude identificar un comprobante de pago exitoso en el archivo. Si deseas reportar un pago, envía una captura clara y completa con monto y referencia. Si es una falla o un cambio de clave, escribe *soporte técnico*.")
+        if uncertain:
+            message = ("Gracias por enviarnos el archivo. No pudimos confirmar el estado de la operación. "
+                       "Si el banco la muestra como pendiente, espera el resultado antes de volver a pagar. "
+                       "Si ya se completó, indícanoslo por aquí para revisarla.")
+        else:
+            message = ("¡Gracias por enviarnos el archivo! 👋 No pudimos leerlo automáticamente. "
+                       "Si es un comprobante, indícanos el nombre del titular y el teléfono de origen del Pago Móvil "
+                       "si aún no los has enviado. No hace falta repetir los datos ni volver a pagar.")
+        await send_notice(self,sender,"media:"+key,now,message)
 
     async def process(self, msg, client):
         kind = msg.get("type")
@@ -124,7 +158,10 @@ class Billing:
         if meta.get("sha256") not in (digest,base64.b64encode(bytes.fromhex(digest)).decode()):
             return
         text = await asyncio.to_thread(read_media,bytes(buf),mime)
-        if not receipt(text) or re.search(r"rechazad|fallid|no pasó|no paso|pendiente|reversad|cancelado por el banco",item.get("caption",""),re.I):
+        caption = item.get("caption") or ""
+        if blocked(text) or blocked(re.sub(r"\bcancelad[oa]\b(?! por el banco)", "", caption, flags=re.I)) or re.search(r"no pas[oó]",caption,re.I):
+            return await self.image_help(sender,now,uncertain=True)
+        if not receipt(text):
             return await self.image_help(sender,now)
         await self.capture(msg,text,digest,client)
 
