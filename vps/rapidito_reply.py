@@ -241,7 +241,7 @@ def promise_prompt(today):
         return CLOSED
     return (f'¡Hola! 👋 Con gusto te ayudamos a solicitar una *promesa de pago* en Wifi Rapidito.\n\n'
             '¿A nombre de quién está el servicio y qué día te comprometes a pagar?\n'
-            'Envíanos en un solo mensaje el *nombre completo del titular* en la primera línea y la *fecha de pago* (DD/MM/AAAA) en la segunda.\n\n'
+            'Puedes enviar el *nombre completo del titular* y la *fecha de pago* (DD/MM/AAAA) juntos o por separado.\n\n'
             f'Puedes elegir desde hoy hasta el *{promise_limit(today):%d/%m/%Y}*, inclusive. Debes tener una sola factura pendiente y escribir desde el número registrado. Para cancelar la solicitud, escribe *cancelar*.')
 
 def wants_promise(body):
@@ -254,14 +254,18 @@ def promise_details(body,today):
     m=re.fullmatch(r"([^\W\d_]+(?:[ '\-]+[^\W\d_]+)+?)[,\s]+(?:(?:fecha(?: de pago)?|para)\s*:?\s*)?(?:el (?:dia |día )?)?(\d{1,2}(?:[/-]\d{1,2}(?:[/-]\d{4})?| (?:de )?[a-z]+(?: (?:de )?\d{4})?)?)",s,re.I)
     if not m or len(m[1])>120:
         return None
-    parts=re.split(r'[/-]| (?:de )?',fold(m[2]))
+    due=promise_date(m[2],today)
+    return (m[1],due) if due else None
+
+def promise_date(raw,today):
+    parts=re.split(r'[/-]| (?:de )?',fold(raw))
     try:
         day=int(parts[0])
         end=promise_limit(today)
         month=(end.month if day<=5 else today.month) if len(parts)==1 else (int(parts[1]) if parts[1].isdigit() else MONTHS.index(parts[1])+1)
         year=int(parts[2]) if len(parts)==3 else (end.year if month==end.month else today.year)
         due=today.replace(year=year,month=month,day=day)
-        return (m[1],due) if today<=due<=end else None
+        return due if today<=due<=end else None
     except ValueError:
         return None
 
@@ -339,7 +343,7 @@ def promise_store(db,key,action,now):
         c.execute('CREATE TABLE IF NOT EXISTS promise_sessions(k TEXT PRIMARY KEY, ts INTEGER)')
         c.execute('DELETE FROM promise_sessions WHERE ts<=?',(now-3600,))
         if action=='start':
-            c.execute('INSERT OR REPLACE INTO promise_sessions VALUES(?,?)',(key,now))
+            c.execute('INSERT OR REPLACE INTO promise_sessions(k,ts) VALUES(?,?)',(key,now))
         elif action=='submit':
             c.execute('CREATE TABLE IF NOT EXISTS promise_sent(k TEXT PRIMARY KEY, ts INTEGER)')
             return c.execute('INSERT OR IGNORE INTO promise_sent VALUES(?,?)',(key,now)).rowcount==1
@@ -381,31 +385,93 @@ async def register_promise(b,sender,holder,due,today):
         note=await activation_note(get,sid) if activate else ''
         return f'✅ WispHub registró tu promesa de pago para el *{due:%d/%m/%Y}*. {note} Recuerda pagar a más tardar ese día y enviarnos tu comprobante. ¡Gracias por tu compromiso!'
 
+def promise_parts(body,today):
+    """Extract a holder independently of the validity of the requested date."""
+    text=' '.join(body.strip(' .!¡').split())
+    text=re.sub(r'^(?:hola[, ]+)?soy +','',text,flags=re.I)
+    text=re.sub(r'^(?:titular|nombre(?: del titular)?)(?: es |: *| +)','',text,flags=re.I)
+    text=re.sub(r'\b(?:(?:quiero|solicito|necesito) +)?(?:una +)?promesa(?: de pago)?\b',' ',text,flags=re.I)
+    text=' '.join(text.split())
+    text=re.sub(r'\bfecha(?: de (?:la|pago))?(?: es)?\s*:?\s*',' ',text,flags=re.I)
+    text=' '.join(text.split())
+    match=re.search(r"(?<!\S)(?:(?:para +)?(?:el +)?(?:d[ií]a +)?)?(\d{1,2}(?:[/-]\d{1,2}(?:[/-]\d{4})?| (?:de )?[a-z]+(?: (?:de )?\d{4})?)?)$",text,re.I)
+    holder=text[:match.start()].strip(' ,') if match else text
+    if holder and match and (re.search(r'\d',holder) or re.search(
+            r'\b(no|cancelar|anular|modificar|cambiar|ya tengo|ya hice|consultar|estado de|o)\b',fold(holder))):
+        return None,None,'ambiguous'
+    if (len(holder)>120 or not re.fullmatch(r"[^\W\d_]+(?:[ '\-]+[^\W\d_]+)+",holder)
+            or re.search(r'\b(ya|te|envie|hola|quiero|necesito|pago|para|gracias|buenas|no|si|datos|informacion|procesala|favor|prorroga|compromiso|solicito|pagar|hasta|es|mi|me|del servicio)\b',fold(holder))):
+        holder=None
+    if not match:
+        return holder,None,'ambiguous' if re.search(r'\d',text) else None
+    raw=match[1]
+    due=promise_date(raw,today)
+    return holder,due,None if due else raw
+
+def promise_step(db,key,body,now,stamp,today):
+    # Serialize partial replies and consume a completed request only once.
+    with sqlite3.connect(db,timeout=6) as c:
+        c.execute('BEGIN IMMEDIATE')
+        c.execute('CREATE TABLE IF NOT EXISTS promise_sessions(k TEXT PRIMARY KEY, ts INTEGER)')
+        if 'draft' not in {row[1] for row in c.execute('PRAGMA table_info(promise_sessions)')}:
+            c.execute('ALTER TABLE promise_sessions ADD COLUMN draft TEXT')
+        c.execute('DELETE FROM promise_sessions WHERE ts<=?',(now-3600,))
+        row=c.execute('SELECT ts,draft FROM promise_sessions WHERE k=?',(key,)).fetchone()
+        if not row and not wants_promise(body):
+            return None
+        start,data=row or (now,None)
+        if stamp<start-2:
+            return ''
+        if fold(body.strip()) in ('cancelar','cancelar solicitud','cancelar promesa','cancelar promesa de pago'):
+            c.execute('DELETE FROM promise_sessions WHERE k=?',(key,))
+            return 'Solicitud cancelada. No se registró ninguna promesa.'
+        sent=datetime.fromtimestamp(stamp,CARACAS).date()
+        if (today.day<13 or sent.day<13 or sent.month!=today.month
+                or datetime.fromtimestamp(start,CARACAS).date().month!=today.month):
+            c.execute('DELETE FROM promise_sessions WHERE k=?',(key,))
+            return CLOSED
+        draft=json.loads(data or '{}')
+        holder,due,bad=promise_parts(body,today)
+        if holder:
+            prior=draft.get('holder','')
+            if not prior or fold(prior)!=fold(holder) or (not holder.isascii() and prior.isascii()) or 'ñ' in holder.lower():
+                draft['holder']=holder
+        if bad:
+            draft.pop('due',None)
+            draft['bad']=bad
+        if due:
+            draft['due']=due.isoformat()
+            draft.pop('bad',None)
+        holder=draft.get('holder')
+        due=datetime.fromisoformat(draft['due']).date() if draft.get('due') else None
+        if due and due>=today and holder:
+            c.execute('DELETE FROM promise_sessions WHERE k=?',(key,))
+            return holder,due
+        limit=promise_limit(today)
+        if draft.get('bad') or holder:
+            bad=draft.get('bad')
+            reason=''
+            if bad:
+                reason=('No pude identificar una fecha única. ' if bad=='ambiguous' else
+                        f'La fecha {bad} no es válida para esta solicitud. ')
+            prompt=reason+f'Indica solo la fecha de pago entre el {today:%d/%m/%Y} y el {limit:%d/%m/%Y} (DD/MM/AAAA).'
+            asked='date-error' if bad else 'date'
+        elif due:
+            asked='holder'
+            prompt='¿Cuál es el nombre completo del titular del servicio? Ya tenemos la fecha.'
+        else:
+            asked='both'
+            prompt=promise_prompt(today)
+        repeat=draft.get('asked')==asked
+        draft['asked']=asked
+        c.execute('INSERT OR REPLACE INTO promise_sessions(k,ts,draft) VALUES(?,?,?)',(key,start,json.dumps(draft)))
+        return '' if repeat else prompt
+
 async def promise_chat(b,msg,sender,key,body,now,stamp):
     today=datetime.fromtimestamp(now,CARACAS).date()
-    sent=datetime.fromtimestamp(stamp,CARACAS).date()
-    async def store(action):
-        return await asyncio.to_thread(promise_store,b.db,key,action,now)
-    if wants_promise(body):
-        if today.day<13 or sent.day<13 or sent.month!=today.month:
-            return CLOSED
-        await store('start')
-        return promise_prompt(today)
-    if len(body)>250 or not (session:=await store('read')):
-        return
-    if stamp<session[0]-2:
-        return
-    if fold(body.strip()) in ('cancelar','cancelar solicitud','cancelar promesa','cancelar promesa de pago'):
-        await store('close')
-        return 'Solicitud cancelada. No se registró ninguna promesa.'
-    if today.day<13 or datetime.fromtimestamp(session[0],CARACAS).date().month!=today.month:
-        await store('close')
-        return CLOSED
-    details=promise_details(body,today)
-    if not details:
-        return f'Para continuar, escribe el nombre completo del titular y debajo la fecha de pago entre el {today:%d/%m/%Y} y el {promise_limit(today):%d/%m/%Y}. Usa DD/MM/AAAA. Para salir, escribe *cancelar*.'
-    if not await store('close'):
-        return
+    details=await asyncio.to_thread(promise_step,b.db,key,body,now,stamp,today)
+    if not isinstance(details,tuple):
+        return details
     try:
         return await register_promise(b,sender,*details,today)
     except Exception:
@@ -579,7 +645,7 @@ async def handle(b,msg):
             fields=short_reply(body,datetime.fromtimestamp(stamp,CARACAS).date())
     if claim is not None and (fields or not body.strip()):
         fields['early_payment']=claim
-    if not fields or (set(fields)=={'holder','date'} and await asyncio.to_thread(promise_store,b.db,key,'read',now)):
+    if not fields or (set(fields)<={'holder','date'} and (wants_promise(body) or await asyncio.to_thread(promise_store,b.db,key,'read',now))):
         if wants_validation(body):
             mid=msg.get('id') or str(stamp)
             notice=hmac.digest(b.secret,('guide:'+key+':'+mid).encode(),'sha256').hex()
@@ -591,6 +657,8 @@ async def handle(b,msg):
             await send_notice(b,sender,key,now,SUPPORT)
         elif isinstance(body,str) and len(body)<=500:
             reply=await promise_chat(b,msg,sender,key,body,now,stamp)
+            if reply=='':
+                return
             if reply:
                 mid=msg.get('id') or str(stamp)+body
                 notice=hmac.digest(b.secret,('promise-msg:'+key+':'+mid).encode(),'sha256').hex()

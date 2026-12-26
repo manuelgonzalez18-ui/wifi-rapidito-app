@@ -141,8 +141,8 @@ jobs:
               if hashlib.sha256(file.read_bytes()).hexdigest()!=expected:
                   raise RuntimeError('Unexpected version '+file.name)
           verify(p,'b0b5a5b5fb6626b658f6118a4f5baa1fe5373eb55704abe6e5091a16eeaf1eba')
-          verify(a,'fafa3c8fb398b774bdc3a63d4ab6cb4d78a3f0774df4366ddd5442e5da71794c')
-          verify(q,'b0b5a5b5fb6626b658f6118a4f5baa1fe5373eb55704abe6e5091a16eeaf1eba')
+          verify(a,'5aebe2732952cd88cf09808363de29349782a9eca85ce834e03886f014d6e72e')
+          verify(q,'9b01afd27e241055c0ef8cf636e4abb99b95e693dff70e948c8e442428a3c207')
           verify(t,'5aebe2732952cd88cf09808363de29349782a9eca85ce834e03886f014d6e72e')
           compile(t.read_bytes(),str(t),'exec')
           mod={}
@@ -151,6 +151,8 @@ jobs:
           assert not mod['promotion_lines']('No pagué en promoción')[1]
           assert not mod['promotion_lines']('¿Hay promoción?')[1]
           day=datetime.date(2026,12,24)
+          assert mod['promise_parts']('Titular es Ana Perez fecha de la promesa es el 05/12/2026',day)==('Ana Perez',None,'05/12/2026')
+          assert mod['promise_parts']('05/01/2027',day)[1]==datetime.date(2027,1,5)
           fields=mod['read_fields']('PagomovilBDV Comercios 23.724,16 Bs Fecha 10/12/2026 Operacion 001234005678',day)
           assert fields==dict(date='2026-12-10',reference='005678',bank='0102',amount='23724.16')
           assert set(mod['short_reply']('Cliente Prueba\n04120000000',day))=={'holder','phone'}
@@ -159,12 +161,12 @@ jobs:
           probe={'probe':True,'ts':int(time.time()),'nonce':os.urandom(20).hex()}
           assert asyncio.run(mod['portal'](probe,pathlib.Path('/var/lib/rapidito-cobros/portal-key').read_bytes().strip()))=='ready'
           print('CHECK portal_ready')
-          shutil.copy2(a,a.with_suffix('.before-ocr'))
-          shutil.copy2(p,p.with_suffix('.before-ocr'))
+          shutil.copy2(a,a.with_suffix('.before-promise-drafts'))
+          shutil.copy2(p,p.with_suffix('.before-promise-drafts'))
           os.replace(q,p)
           try: os.replace(t,a)
           except Exception:
-              shutil.copy2(p.with_suffix('.before-ocr'),p)
+              shutil.copy2(p.with_suffix('.before-promise-drafts'),p)
               raise
           print('CHECK parser_installed')
           PY
@@ -172,6 +174,7 @@ jobs:
           for i in {1..15}; do
            if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
           import rapidito_reply,httpx,hmac,pathlib,rapidito_cobros
+          assert hasattr(rapidito_reply,'promise_step')
           assert hasattr(rapidito_cobros.Billing,'capture') and hasattr(rapidito_reply,'read_fields')
           data=b'{"object":"whatsapp_business_account","entry":[]}'
           sig='sha256='+hmac.digest(pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes().strip(),data,'sha256').hex()
@@ -184,8 +187,8 @@ jobs:
            then exit 0; fi
            sleep 3
           done
-          docker exec "$target" mv /app/rapidito_cobros.before-ocr /app/rapidito_cobros.py
-          docker exec "$target" mv /app/rapidito_reply.before-ocr /app/rapidito_reply.py
+          docker exec "$target" mv /app/rapidito_cobros.before-promise-drafts /app/rapidito_cobros.py
+          docker exec "$target" mv /app/rapidito_reply.before-promise-drafts /app/rapidito_reply.py
           docker restart "$target" >/dev/null
           exit 1
           REMOTE

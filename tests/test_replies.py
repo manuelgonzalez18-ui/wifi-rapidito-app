@@ -120,6 +120,35 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*(say('Ana Perez\n05/01/2027') for _ in range(3)))
             register.assert_awaited_once()
 
+    async def test_partial_promise(self):
+        with tempfile.TemporaryDirectory() as d, patch('vps.rapidito_reply.register_promise',new_callable=AsyncMock,return_value='ok') as register:
+            b=Billing(b'key','fake','v23.0',d+'/db')
+            now=int(datetime(2026,12,25,12,tzinfo=CARACAS).timestamp())
+            async def say(text,key='a',offset=0):
+                return await promise_chat(b,{},'584140000000',key,text,now+offset,now+offset)
+            with sqlite3.connect(b.db) as db:
+                db.execute('CREATE TABLE promise_sessions(k TEXT PRIMARY KEY, ts INTEGER)')
+            first=await say('Soy Ana Perez quiero una promesa de pago para el 31/12/2009')
+            self.assertIn('31/12/2009',first)
+            self.assertNotIn('titular',first)
+            for text in ['Ana Pérez','Ana Pérez 05/12/2026','Titular es Ana Perez fecha de la promesa es el 05/12/2026',
+                         'Ya te lo envie','Procesala','Ana Perez\n05/12/2026','promesa de pago','sí','05/01/2026']:
+                self.assertEqual(await say(text),'')
+            register.assert_not_awaited()
+            self.assertEqual(await say('05/01/2027'),'ok')
+            register.assert_awaited_once()
+            self.assertEqual(register.await_args.args[2:4],('Ana Pérez',datetime(2027,1,5).date()))
+            self.assertIn('titular',await say('Promesa de pago para el 5','b'))
+            self.assertEqual(await say('Ana Perez','b'),'ok')
+            self.assertIn('fecha',await say('Ana Perez promesa de pago','c'))
+            self.assertIn('fecha',await say('05/01/2027 o 04/01/2027','c'))
+            self.assertIn('cancelada',await say('cancelar','c'))
+            self.assertIsNone(await say('05/01/2027','c'))
+            await say('promesa de pago','d')
+            await say('Ana Perez','d')
+            self.assertIsNone(await say('05/01/2027','d',3601))
+            self.assertEqual(register.await_count,2)
+
     async def test_promise_registration(self):
         from unittest.mock import patch
         today=datetime(2026,12,31,tzinfo=CARACAS)
