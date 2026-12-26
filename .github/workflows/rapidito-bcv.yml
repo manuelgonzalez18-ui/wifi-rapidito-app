@@ -1,0 +1,194 @@
+name: Rapidito BCV and early payment
+on:
+  push:
+    branches: [feat/rapidito-cobros-firmados]
+    paths: ['public/rapidito_service.php', 'public/crm_payment_lib.php', 'vps/rapidito_reply.py', 'vps/rapidito_cobros.py', '.github/workflows/rapidito-bcv.yml']
+permissions:
+  contents: read
+concurrency: rapidito-bcv-deploy
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Fetch payment files from the exact revision
+        run: |
+          git init -q
+          git fetch --depth=1 --no-recurse-submodules "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout "$GITHUB_SHA" -- public/rapidito_service.php public/crm_payment_lib.php tests/wa.php vps/rapidito_reply.py vps/rapidito_cobros.py
+      - name: Test rate and bank guards
+        run: |
+          php -l public/crm_payment_lib.php
+          php tests/wa.php
+      - name: Deploy and verify on Hostinger
+        if: contains(github.event.head_commit.message, '[bot-only]') == false
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_USER: ${{ secrets.HOSTINGER_USER }}
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOSTINGER_SSH_KEY" | tr -d '\r' > ~/.ssh/rapidito_release
+          ssh-keyscan -T 10 -p 65002 -H "$HOSTINGER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          remote() { ssh -i ~/.ssh/rapidito_release -p 65002 "$HOSTINGER_USER@$HOSTINGER_HOST" "$@"; }
+          private='domains/wifirapidito.com/.wifi-rapidito-private'
+          tar -C public -cf - rapidito_service.php crm_payment_lib.php | remote "set -eu; umask 077; cd $private; mkdir bcv-$GITHUB_SHA; cd bcv-$GITHUB_SHA; tar -xf -"
+          remote "bash -s -- $GITHUB_SHA" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          cd "$HOME/domains/wifirapidito.com/.wifi-rapidito-private"
+          stage=bcv-$1
+          web=../public_html
+          check() {
+            if ! echo "$2  $1" | sha256sum -c --status; then echo "CHECK version mismatch $1"; exit 1; fi
+          }
+          check "$stage/rapidito_service.php" 5662c2c68fbedd21fe20cb671b3e3706ac3483e96e0f8476228ffdd6071816d4
+          check "$stage/crm_payment_lib.php" fbeda5484aca1ad9994e113cd20ae65818969de3e4c94d8e6f1eb217dd4cd4f8
+          if cmp -s wa-service.php "$stage/rapidito_service.php" && cmp -s "$web/crm_payment_lib.php" "$stage/crm_payment_lib.php"; then
+            echo "CHECK portal already current"
+            exit 0
+          fi
+          check wa-service.php 2a32ce195b3905aa113c8ce978b58e14c17acfe66f563b9de52418eff2cee102
+          check "$web/crm_inbox.php" b118faa8df050bec0e1891b5e7e7225ec09b6ee1358ec30a28526b6b68dbaba8
+          check "$web/crm_payment_lib.php" bc8aa8395871e205ff4775d830089f5e28c98740d013cd6a0f981efd711d5496
+          grep -q 'wa-service.php' "$web/rapidito_whatsapp.php"
+          grep -q 'function reserveVerifiedTransfer' "$web/payment_audit_lib.php"
+          grep -Eq "'accion' *=> *1," "$web/proxy_payments.php"
+          php -l "$stage/rapidito_service.php"
+          php -l "$stage/crm_payment_lib.php"
+          echo 'CHECK validating historical rate from production'
+          php -d display_errors=0 -r '
+            require "../public_html/crm_payment_lib.php";
+            require $argv[1]."/rapidito_service.php";
+            $c=curl_init("https://ve.dolarapi.com/v1/historicos/dolares/oficial");
+            curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>14]);
+            $h=json_decode(curl_exec($c),true);
+            if(curl_getinfo($c,CURLINFO_HTTP_CODE)!==200)exit(2);
+            waRate((new DateTimeImmutable("today",new DateTimeZone("America/Caracas")))->format("Y-m-d"),$h);
+          ' "$stage"
+          cp -p wa-service.php "$stage/previous-private"
+          cp -p "$web/crm_payment_lib.php" "$stage/previous-crm"
+          chmod --reference="$web/crm_payment_lib.php" "$stage/crm_payment_lib.php"
+          chmod --reference=wa-service.php "$stage/rapidito_service.php"
+          rollback() {
+            cp -p "$stage/previous-private" "$stage/restore"
+            mv "$stage/restore" wa-service.php
+            cp -p "$stage/previous-crm" "$stage/restore"
+            mv "$stage/restore" "$web/crm_payment_lib.php"
+            echo 'CHECK rolled back'
+          }
+          trap rollback ERR
+          mv "$stage/rapidito_service.php" wa-service.php
+          mv "$stage/crm_payment_lib.php" "$web/crm_payment_lib.php"
+          echo 'CHECK signed read-only portal probe'
+          php -d display_errors=0 -r '
+            $body=json_encode(["ts"=>time(),"nonce"=>bin2hex(random_bytes(20)),"probe"=>true]);
+            $sig=hash_hmac("sha256",$body,trim(file_get_contents("wa-key")));
+            $c=curl_init("https://www.wifirapidito.com/rapidito_whatsapp.php");
+            curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_POSTFIELDS=>$body,CURLOPT_TIMEOUT=>35,
+              CURLOPT_HTTPHEADER=>["Content-Type: application/json","X-Rapidito-Signature: ".$sig]]);
+            $r=json_decode(curl_exec($c),true);
+            if(($r["state"]??"")!=="ready")exit(3);
+          '
+          trap - ERR
+          echo 'CHECK BCV and signed portal ready'
+          REMOTE
+      - name: Configure SSH for the existing Rapidito VPS
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.BOT_VPS_HOST }}
+          VPS_SSH_KEY_B64: ${{ secrets.BOT_VPS_SSH_KEY_B64 }}
+          VPS_PORT_RAW: ${{ secrets.BOT_VPS_PORT }}
+        run: |
+          set -euo pipefail
+          test -n "$VPS_HOST"
+          test -n "$VPS_SSH_KEY_B64"
+          VPS_PORT="$(printf '%s' "$VPS_PORT_RAW" | tr -d '[:space:]')"
+          if ! [[ "$VPS_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$VPS_PORT" -lt 1 ] || [ "$VPS_PORT" -gt 65535 ]; then VPS_PORT=22; fi
+          mkdir -p ~/.ssh
+          printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 --decode > ~/.ssh/rapidito_vps
+          chmod 600 ~/.ssh/rapidito_vps
+          ssh-keygen -y -f ~/.ssh/rapidito_vps >/dev/null
+          for i in 1 2 3; do ssh-keyscan -T 10 -t ed25519 -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/vps_hosts 2>/dev/null && break; sleep 4; done
+          echo "RAPIDITO_HOST=$VPS_HOST" >> "$GITHUB_ENV"
+          echo "RAPIDITO_PORT=$VPS_PORT" >> "$GITHUB_ENV"
+
+      - name: Verify SSH host identity
+        run: |
+          test "$(ssh-keygen -lf ~/.ssh/vps_hosts | cut -d' ' -f2)" = 'SHA256:bO3AdnzChlN7ZSaozrNfs3C0wLT6cvMyI4Jg1D78qYQ'
+      - name: Deploy ordered receipt intake and verify portal connectivity
+        run: |
+          set -euo pipefail
+          remote=(ssh -i ~/.ssh/rapidito_vps -p "$RAPIDITO_PORT" -o UserKnownHostsFile=~/.ssh/vps_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "root@$RAPIDITO_HOST")
+          target="$("${remote[@]}" "docker ps --filter publish=5000 --format '{{.ID}}'")"
+          [[ "$target" =~ ^[0-9a-f]{12}$ ]]
+          for name in rapidito_reply rapidito_cobros; do
+            "${remote[@]}" "docker exec -i $target sh -c 'cat > /app/$name.stage'" < "vps/$name.py"
+          done
+          "${remote[@]}" "bash -se -- $target" <<'REMOTE'
+          target="$1"
+          set -eo pipefail
+          docker exec -i "$target" python -B - <<'PY'
+          import hashlib,pathlib,datetime,shutil,os
+          p=pathlib.Path('/app/rapidito_reply.py')
+          q=p.with_suffix('.stage')
+          a=pathlib.Path('/app/rapidito_cobros.py')
+          t=a.with_suffix('.stage')
+          def verify(file,expected):
+              if hashlib.sha256(file.read_bytes()).hexdigest()!=expected:
+                  raise RuntimeError('Unexpected version '+file.name)
+          verify(p,'b0b5a5b5fb6626b658f6118a4f5baa1fe5373eb55704abe6e5091a16eeaf1eba')
+          verify(a,'5aebe2732952cd88cf09808363de29349782a9eca85ce834e03886f014d6e72e')
+          verify(q,'9b01afd27e241055c0ef8cf636e4abb99b95e693dff70e948c8e442428a3c207')
+          verify(t,'5aebe2732952cd88cf09808363de29349782a9eca85ce834e03886f014d6e72e')
+          compile(t.read_bytes(),str(t),'exec')
+          mod={}
+          exec(compile(q.read_bytes(),str(q),'exec'),mod)
+          assert mod['promotion_lines']('Pagué en promoción')==('',True)
+          assert not mod['promotion_lines']('No pagué en promoción')[1]
+          assert not mod['promotion_lines']('¿Hay promoción?')[1]
+          day=datetime.date(2026,12,24)
+          assert mod['promise_parts']('Titular es Ana Perez fecha de la promesa es el 05/12/2026',day)==('Ana Perez',None,'05/12/2026')
+          assert mod['promise_parts']('05/01/2027',day)[1]==datetime.date(2027,1,5)
+          fields=mod['read_fields']('PagomovilBDV Comercios 23.724,16 Bs Fecha 10/12/2026 Operacion 001234005678',day)
+          assert fields==dict(date='2026-12-10',reference='005678',bank='0102',amount='23724.16')
+          assert set(mod['short_reply']('Cliente Prueba\n04120000000',day))=={'holder','phone'}
+          assert os.getenv('WISPHUB_API_KEY')
+          import time,asyncio
+          probe={'probe':True,'ts':int(time.time()),'nonce':os.urandom(20).hex()}
+          assert asyncio.run(mod['portal'](probe,pathlib.Path('/var/lib/rapidito-cobros/portal-key').read_bytes().strip()))=='ready'
+          print('CHECK portal_ready')
+          shutil.copy2(a,a.with_suffix('.before-promise-drafts'))
+          shutil.copy2(p,p.with_suffix('.before-promise-drafts'))
+          os.replace(q,p)
+          try: os.replace(t,a)
+          except Exception:
+              shutil.copy2(p.with_suffix('.before-promise-drafts'),p)
+              raise
+          print('CHECK parser_installed')
+          PY
+          docker restart -t 110 "$target" >/dev/null
+          for i in {1..15}; do
+           if docker exec -i "$target" python -B - 2>/dev/null <<'PY'
+          import rapidito_reply,httpx,hmac,pathlib,rapidito_cobros
+          assert hasattr(rapidito_reply,'promise_step')
+          assert hasattr(rapidito_cobros.Billing,'capture') and hasattr(rapidito_reply,'read_fields')
+          data=b'{"object":"whatsapp_business_account","entry":[]}'
+          sig='sha256='+hmac.digest(pathlib.Path('/var/lib/rapidito-cobros/app-secret').read_bytes().strip(),data,'sha256').hex()
+          r=httpx.post('https://webhook.wifirapidito.com/webhook',content=data,headers={'Content-Type':'application/json','X-Hub-Signature-256':sig},timeout=6)
+          assert r.status_code==200 and r.headers.get('x-rapidito-routing')=='billing-v1'
+          assert rapidito_cobros.receipt('Recibo Referencia 123456 Banco emisor Banco receptor Monto Bs 100,00')
+          assert not rapidito_cobros.receipt('Recibo Referencia 123456 Banco emisor Banco receptor Monto Bs 100,00 pendiente')
+          print("CHECK healthy")
+          PY
+           then exit 0; fi
+           sleep 3
+          done
+          docker exec "$target" mv /app/rapidito_cobros.before-promise-drafts /app/rapidito_cobros.py
+          docker exec "$target" mv /app/rapidito_reply.before-promise-drafts /app/rapidito_reply.py
+          docker restart "$target" >/dev/null
+          exit 1
+          REMOTE

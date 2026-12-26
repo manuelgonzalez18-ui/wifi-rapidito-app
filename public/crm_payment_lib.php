@@ -39,6 +39,10 @@ function crmFields(array $input, $partial = false) {
         crmCheck((float)$out['amount'] > 0, 'El monto debe ser positivo.');
     }
     if (isset($out['phone'])) $out['phone'] = '58' . substr($out['phone'], -10);
+    if (array_key_exists('early_payment',$input)) {
+        crmCheck(is_bool($input['early_payment']),'Indicador de pronto pago inválido.');
+        $out['early_payment']=$input['early_payment'];
+    }
     return $out;
 }
 
@@ -129,4 +133,36 @@ function crmDismiss($chat, $event) {
     $path = crmQueueDir() . '/' . $event . '.json';
     $row = json_decode((string)@file_get_contents($path), true);
     if (($row['chat'] ?? '') === $chat) file_put_contents($path, '{}', LOCK_EX);
+}
+
+// Reuse the same bank and invoice checks as the signed WhatsApp handler.
+function crmAutoRegister($body,$fetch,$credit,$reserve,$register,$audit) {
+    $fields=crmFields($body,true);
+    if(array_diff(['holder','phone','date','amount','bank','reference'],array_keys($fields)))return 'incomplete';
+    $full=$fields['reference'];
+    $fields['reference']=substr($full,-6);
+    $sender=$body['sender']??'';
+    crmCheck(is_string($sender) && preg_match('/^(?:0|58)4[0-9]{9}$/D',$sender),'sender');
+    $fields['sender']='58'.substr($sender,-10);
+    $read=static function($path)use($fields,$fetch){
+        if(preg_match('~^clientes/(\d+)/saldo/$~',$path,$m) && isset($fields['service']))
+            crmCheck($m[1]===$fields['service'],'service');
+        if(preg_match('~^facturas/(\d+)/$~',$path,$m) && isset($fields['invoice']))
+            crmCheck($m[1]===$fields['invoice'],'invoice');
+        return $fetch($path);
+    };
+    $check=static function($f)use($credit,$full){
+        $result=$credit($f);
+        crmCheck(str_ends_with((string)($result['confirmedReference']??''),$full),'reference');
+        return $result;
+    };
+    $lock=static function($invoice,$ref,$date)use($reserve){
+        $reserve($invoice,$ref,$date,'crminbox');
+    };
+    $log=static function($record)use($audit,$fields){
+        $record['source']='crminbox';
+        $record['crm_chat']=$fields['chat'];
+        return $audit($record);
+    };
+    return waRegister($fields,$read,$check,$lock,$register,$log);
 }
